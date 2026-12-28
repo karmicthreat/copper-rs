@@ -32,7 +32,7 @@ use cu29_runtime::curuntime::{
 };
 use cu29_runtime::planner::{
     CuPlanBackground, CuPlanBackgroundResult, CuPlanPlacement, CuPlanThread, LanePlan,
-    PlanEntityKind, assemble_runtime_plan_for_mission,
+    PlanEntityKind, StepWait, assemble_runtime_plan_for_mission,
 };
 use cu29_traits::{CuError, CuResult};
 use proc_macro2::{Ident, Span};
@@ -6698,7 +6698,8 @@ fn build_lane_executor_tokens(
 
     let mut worker_spawns = Vec::with_capacity(lane_plan.workers.len());
     let copperlists_per_cycle = u64::from(lane_plan.copperlists_per_cycle);
-    for (worker_index, worker) in lane_plan.workers.iter().enumerate() {
+    let worker_steps = compiled.worker_steps()?;
+    for (worker_index, (worker, steps)) in lane_plan.workers.iter().zip(&worker_steps).enumerate() {
         let CuPlanPlacement::Thread { cpu, policy } = &worker.placement else {
             return Err(CuError::from(format!(
                 "Worker executor requires thread placement for '{}'",
@@ -6710,54 +6711,41 @@ fn build_lane_executor_tokens(
         let worker_length = compiled.worker_lengths[worker_index];
         let mut blocks = Vec::new();
 
-        for &index in &worker.occurrences {
-            if compiled.base_of[index].is_some() {
-                continue;
-            }
-            let occurrence = lane_plan.occurrences[index];
-            let stage = compiled.stage_of_step[occurrence.step]
-                .expect("executable occurrence must have a generated stage");
-            let stage_ident = &stage_idents[stage];
-            let copperlist_offset = u64::from(occurrence.copperlist);
-            let waits: Vec<_> = compiled
-                .dependencies
-                .iter()
-                .filter(|(_, to, _)| *to == index)
-                .map(|(from, _, lag)| {
-                    let from_worker = compiled.owner[*from];
-                    let from_length = compiled.worker_lengths[from_worker];
-                    let from_progress = compiled.progress[*from];
-                    let lag = u64::from(*lag);
-                    quote! {
-                        if cycle >= #lag {
-                            let required_progress =
-                                (cycle - #lag) * #from_length + #from_progress;
-                            if !lanes.wait_progress(#from_worker, required_progress) {
-                                break '__cu_worker;
-                            }
-                        }
-                    }
-                })
-                .collect();
-            let dependent_workers: BTreeSet<usize> = compiled
-                .dependencies
-                .iter()
-                .filter(|(from, _, _)| *from == index)
-                .map(|(_, to, _)| compiled.owner[*to])
-                .collect();
-            let progress = compiled.progress[index];
-            let terminal = compiled.finish_counts[index] != 0;
-            let publish = (!dependent_workers.is_empty() || terminal).then(|| {
-                let dependent_workers = dependent_workers.iter();
+        for step in steps {
+            let stage_ident = &stage_idents[step.stage];
+            let copperlist_offset = step.copperlist_offset;
+            let waits = step.waits.iter().map(|wait| {
+                let StepWait {
+                    from_worker,
+                    from_length,
+                    from_progress,
+                    lag,
+                } = *wait;
                 quote! {
-                    lanes.publish_progress(
-                        #worker_index,
-                        cycle * #worker_length + #progress,
-                        &[#(#dependent_workers),*],
-                        #terminal,
-                    );
+                    cu29::parallel_rt::StepWait {
+                        from_worker: #from_worker,
+                        from_length: #from_length,
+                        from_progress: #from_progress,
+                        lag: #lag,
+                    }
                 }
             });
+            let publish = if step.publishes() {
+                let progress = step.progress;
+                let dependent_workers = &step.dependent_workers;
+                let terminal = step.terminal;
+                quote! {
+                    Some(cu29::parallel_rt::StepPublish {
+                        worker: #worker_index,
+                        worker_length: #worker_length,
+                        progress: #progress,
+                        dependent_workers: &[#(#dependent_workers),*],
+                        terminal: #terminal,
+                    })
+                }
+            } else {
+                quote! { None }
+            };
             let keyframe_fields = keyframe_logging_enabled.then(|| {
                 quote! {
                     let (keyframe_ptr, keyframe_len) = lanes.keyframe_capture(clid);
@@ -6769,17 +6757,14 @@ fn build_lane_executor_tokens(
 
             blocks.push(quote! {
                 {
-                    let clid = first_clid + cycle * #copperlists_per_cycle + #copperlist_offset;
-                    let Some(culist_ptr) = lanes.wait_admitted(clid) else {
-                        break '__cu_worker;
-                    };
-                    #(#waits)*
-                    if lanes.is_shut_down() {
-                        break '__cu_worker;
-                    }
-                    let outcome = if lanes.is_aborted(clid) {
-                        Ok(cu29::curuntime::ProcessStepOutcome::Continue)
-                    } else {
+                    const STEP: cu29::parallel_rt::WorkerStep<'static> =
+                        cu29::parallel_rt::WorkerStep {
+                            copperlists_per_cycle: #copperlists_per_cycle,
+                            copperlist_offset: #copperlist_offset,
+                            waits: &[#(#waits),*],
+                            publish: #publish,
+                        };
+                    let run_stage = |clid: u64, culist_ptr: *mut u8| {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let execution_probe = unsafe { execution_probe_ptr.as_ref() };
                             let monitor = unsafe { monitor_ptr.as_ref() };
@@ -6809,17 +6794,12 @@ fn build_lane_executor_tokens(
                             ))),
                         }
                     };
-                    match outcome {
-                        Ok(cu29::curuntime::ProcessStepOutcome::Continue) => {}
-                        Ok(cu29::curuntime::ProcessStepOutcome::AbortCopperList) => {
-                            lanes.abort(clid);
-                        }
-                        Err(error) => {
-                            lanes.publish_error(clid, error);
-                            break '__cu_worker;
-                        }
+                    match cu29::parallel_rt::run_worker_step(
+                        &*lanes, &STEP, first_clid, cycle, run_stage,
+                    ) {
+                        cu29::parallel_rt::WorkerPass::Continue => {}
+                        cu29::parallel_rt::WorkerPass::Exit => break '__cu_worker,
                     }
-                    #publish
                 }
             });
         }

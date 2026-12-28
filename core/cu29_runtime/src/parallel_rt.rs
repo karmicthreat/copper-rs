@@ -526,6 +526,21 @@ mod lanes {
 #[cfg(all(feature = "std", feature = "parallel-rt"))]
 pub use lanes::LaneExecutor;
 
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+mod dispatch;
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub use dispatch::{DispatchCore, DispatchEnv, DispatchPass, StopRequest, WaitFor};
+
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+mod worker;
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub use crate::planner::StepWait;
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub use worker::{StepPublish, WorkerLanes, WorkerPass, WorkerStep, run_worker_step};
+
 /// Thread API of the generated dispatcher and workers.
 #[cfg(all(feature = "std", feature = "parallel-rt"))]
 #[doc(hidden)]
