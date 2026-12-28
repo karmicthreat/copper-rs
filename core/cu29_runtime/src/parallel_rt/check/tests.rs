@@ -1,6 +1,8 @@
+use super::explore::Bounds;
 use super::explore::explore;
 use super::lane_model::LaneModel;
 use super::lane_model::Wait;
+use super::preset::check_searches;
 use super::tables::ScheduleTables;
 use super::*;
 use crate::config::CuConfig;
@@ -120,6 +122,25 @@ fn fork_join() -> DistributedSchedule {
                 (src: "source", dst: "features", msg: "u32"),
                 (src: "filter", dst: "fuse", msg: "u32"),
                 (src: "features", dst: "fuse", msg: "u32")],
+        )"#,
+    )
+}
+
+/// Source and sink on one worker.
+fn single_worker() -> DistributedSchedule {
+    schedule(
+        r#"(
+            runtime: (planner: (kind: ExplicitSchedule, config: {"plan": (missions: {
+                "default": (
+                    copperlists_per_cycle: 1,
+                    max_in_flight: 2,
+                    steps: [(key: "mission:default|task:source|phase:whole", copperlist: 0),
+                        (key: "mission:default|task:sink|phase:whole", copperlist: 0)],
+                    workers: [(id: "worker", placement: (kind: "thread"), steps: [0, 1])],
+                ),
+            })})),
+            tasks: [(id: "source", type: "Source"), (id: "sink", type: "Sink")],
+            cnx: [(src: "source", dst: "sink", msg: "u32")],
         )"#,
     )
 }
@@ -362,21 +383,7 @@ fn test_finds_hang_when_the_failed_worker_owns_an_older_copperlist() {
 /// get a wrong checkpoint, so this needs an injected one.
 #[test]
 fn test_finds_hang_of_a_wrong_checkpoint_after_a_failure() {
-    let chain = schedule(
-        r#"(
-            runtime: (planner: (kind: ExplicitSchedule, config: {"plan": (missions: {
-                "default": (
-                    copperlists_per_cycle: 1,
-                    max_in_flight: 2,
-                    steps: [(key: "mission:default|task:source|phase:whole", copperlist: 0),
-                        (key: "mission:default|task:sink|phase:whole", copperlist: 0)],
-                    workers: [(id: "worker", placement: (kind: "thread"), steps: [0, 1])],
-                ),
-            })})),
-            tasks: [(id: "source", type: "Source"), (id: "sink", type: "Sink")],
-            cnx: [(src: "source", dst: "sink", msg: "u32")],
-        )"#,
-    );
+    let chain = single_worker();
     assert_verified(&chain, &with_failures(2, Faults::default()));
 
     let faults = Faults {
@@ -960,6 +967,162 @@ fn test_state_budget_makes_the_report_incomplete() {
     );
 }
 
+#[test]
+fn test_quick_preset_verifies_small_graphs() {
+    for schedule in [
+        pipeline(),
+        pipeline_with_capacity(2, 4),
+        fork_join(),
+        single_worker(),
+    ] {
+        let report = check_schedule_preset(&schedule, Preset::Quick).expect("check");
+        std::println!("{report}");
+        assert!(report.is_verified(), "{report}");
+        assert_eq!(report.failure(), None);
+        assert_eq!((report.searches.len(), report.left_out.len()), (2, 0));
+    }
+}
+
+/// One failed stage hangs these schedules: see
+/// [`test_finds_hang_when_the_failed_worker_owns_an_older_copperlist`]. When that is fixed
+/// this fails: move them to [`test_quick_preset_verifies_small_graphs`].
+#[test]
+fn test_quick_preset_finds_the_hang_of_two_copperlist_cycles() {
+    for schedule in [explicit(), ring()] {
+        let report = check_schedule_preset(&schedule, Preset::Quick).expect("check");
+        let [failure, abort] = &report.searches[..] else {
+            panic!("two searches");
+        };
+        let violation = failure.report.violation.as_ref().expect("the known hang");
+        assert_eq!(violation.kind, ViolationKind::Deadlock);
+        assert!(abort.report.is_verified(), "{report}");
+        assert_eq!(
+            report.failure().as_deref(),
+            Some("The search 'one failure' found a violation")
+        );
+        assert!(
+            format!("{report}")
+                .contains("Quick: 1 of 2 searches exhaustive, VIOLATION: [\"one failure\"], "),
+            "{report}"
+        );
+    }
+}
+
+/// Runs the list of `preset` with a budget that no search fits.
+fn exhausted_preset(preset: Preset) -> PresetReport {
+    let schedule = chain(4, 8);
+    let mut searches = preset.searches(8, 1);
+    for search in &mut searches {
+        search.options.max_states = 1_000;
+    }
+    let steps = schedule.worker_steps().unwrap();
+    let tables = ScheduleTables::from_distributed(&schedule, &steps).unwrap();
+    check_searches(&tables, preset, searches).expect("check")
+}
+
+#[test]
+fn test_quick_preset_fails_when_a_search_is_too_large() {
+    let report = exhausted_preset(Preset::Quick);
+    let text = format!("{report}");
+    assert!(!report.is_verified());
+    assert!(
+        text.starts_with("Quick preset: up to 1000 states"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[Quick: one failure]\nIncomplete: stopped at the state budget of 1000"),
+        "{text}"
+    );
+    let summary = text.lines().last().unwrap_or_default();
+    assert!(
+        summary.starts_with(
+            "Quick: 0 of 2 searches exhaustive, INCOMPLETE: [\"one failure\", \"one abort\"], \
+             no violation found, "
+        ),
+        "{text}"
+    );
+    let failure = report.failure().expect("an incomplete search fails");
+    assert!(
+        failure.contains("explicit `CheckOptions`") && failure.contains("`Preset::Extensive`"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn test_extensive_preset_only_reports_a_search_that_is_too_large() {
+    let report = exhausted_preset(Preset::Extensive);
+    assert!(!report.is_verified());
+    assert_eq!(report.failure(), None);
+    assert_eq!((report.searches.len(), report.left_out.len()), (5, 0));
+    let text = format!("{report}");
+    assert!(
+        text.contains("\nExtensive: 0 of 5 searches exhaustive, INCOMPLETE: "),
+        "{text}"
+    );
+}
+
+/// A window of two is the built one here, and there is no window of three.
+#[test]
+fn test_extensive_preset_leaves_out_covered_searches() {
+    let report = check_schedule_preset(&single_worker(), Preset::Extensive).expect("check");
+    std::println!("{report}");
+    assert!(report.is_verified(), "{report}");
+    let names: Vec<_> = report.searches.iter().map(|search| search.name).collect();
+    assert_eq!(
+        names,
+        ["one failure and one abort", "longer run, one failure"]
+    );
+    assert_eq!(report.left_out.len(), 3);
+    assert!(
+        report
+            .left_out
+            .iter()
+            .all(|left_out| left_out.covered_by == "one failure and one abort")
+    );
+    assert!(
+        format!("{report}").contains("(no window of 3 in this schedule)' is part of"),
+        "{report}"
+    );
+}
+
+/// Two failures still hang the runtime. A later change fixes that and lifts this limit.
+#[test]
+fn test_presets_ask_for_one_failure_at_most() {
+    for preset in [Preset::Quick, Preset::Extensive] {
+        for built in 1..=9 {
+            for cycle in 1..=built {
+                let searches = preset.searches(built, cycle as u32);
+                assert!(searches.iter().all(|search| search.options.failures <= 1));
+            }
+        }
+    }
+}
+
+/// The window can only hold a launch back in a run of more CopperLists.
+#[test]
+fn test_preset_searches_can_fill_their_window() {
+    let schedule = pipeline();
+    let steps = schedule.worker_steps().unwrap();
+    let mut tables = ScheduleTables::from_distributed(&schedule, &steps).unwrap();
+    for preset in [Preset::Quick, Preset::Extensive] {
+        for built in 1..=9 {
+            for cycle in 1..=built {
+                tables.max_in_flight = built;
+                tables.storage_slots = built;
+                tables.copperlists_per_cycle = cycle as u32;
+                for PresetSearch { name, options } in preset.searches(built, cycle as u32) {
+                    let bounds = Bounds::new(&tables, &options).expect("bounds");
+                    let window = bounds.tables.max_in_flight;
+                    assert!(
+                        bounds.copperlists > window as u64,
+                        "{preset:?}, {name}: window {window} of {built}, cycle {cycle}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn full(options: &CheckOptions) -> CheckOptions {
     CheckOptions {
         full_search: true,
@@ -1205,6 +1368,37 @@ fn test_search_size_per_window() {
                 );
                 assert!(report.violation.is_none(), "{report}");
             }
+        }
+    }
+}
+
+/// Prints the size and the time of every preset search for two to four workers. A debug
+/// build runs [`Preset::Quick`] only.
+#[test]
+#[ignore = "takes minutes in a release build"]
+fn test_search_size_per_preset() {
+    let presets: &[Preset] = if cfg!(debug_assertions) {
+        &[Preset::Quick]
+    } else {
+        &[Preset::Quick, Preset::Extensive]
+    };
+    for workers in 2..=4 {
+        for &preset in presets {
+            let report = check_schedule_preset(&chain(workers, 8), preset).expect("check");
+            for SearchReport {
+                name,
+                report,
+                elapsed,
+            } in &report.searches
+            {
+                std::println!(
+                    "{workers} workers, {preset:?}, {name}: {} states, complete {}, {:.1} s",
+                    report.states,
+                    report.complete,
+                    elapsed.as_secs_f64()
+                );
+            }
+            std::println!("{report}");
         }
     }
 }

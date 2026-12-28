@@ -3,8 +3,8 @@
 
 use cu29::config::read_configuration;
 use cu29::parallel_rt::check::{
-    Capacity, CheckOptions, CheckReport, Faults, RateLimit, ViolationKind, Window, assert_app,
-    check_app, check_compiled_schedule, check_schedule,
+    Capacity, CheckOptions, CheckReport, Faults, Preset, RateLimit, ViolationKind, Window,
+    assert_app, assert_app_preset, check_app, check_compiled_schedule, check_schedule,
 };
 use cu29::parallel_rt::{ParallelApp, ParallelSchedule};
 use cu29::planner::{DistributedSchedule, assemble_runtime_plan_for_mission};
@@ -81,6 +81,54 @@ mod wide_window {
     #[copper_runtime(config = "tests/parallel_check_window.ron")]
     struct App {}
     pub type WideWindow = App;
+}
+
+#[test]
+fn pipeline_passes_quick() {
+    println!("{}", assert_app_preset::<Healthy>(Preset::Quick));
+}
+
+#[test]
+#[ignore = "extensive search: run `just parallel-check-extensive`"]
+fn pipeline_passes_extensive() {
+    println!("{}", assert_app_preset::<Healthy>(Preset::Extensive));
+}
+
+#[test]
+fn wide_window_passes_quick() {
+    println!("{}", assert_app_preset::<WideWindow>(Preset::Quick));
+}
+
+#[test]
+#[ignore = "extensive search: run `just parallel-check-extensive`"]
+fn wide_window_passes_extensive() {
+    println!("{}", assert_app_preset::<WideWindow>(Preset::Extensive));
+}
+
+#[test]
+fn named_mission_passes_quick() {
+    println!("{}", assert_app_preset::<Threaded>(Preset::Quick));
+}
+
+#[test]
+#[ignore = "extensive search: run `just parallel-check-extensive`"]
+fn named_mission_passes_extensive() {
+    println!("{}", assert_app_preset::<Threaded>(Preset::Extensive));
+}
+
+/// The known hang of [`finds_the_hang_of_the_explicit_schedule`]. When it is fixed this and
+/// the next test fail: remove their `should_panic`.
+#[test]
+#[should_panic(expected = "Deadlock: No thread can run")]
+fn explicit_schedule_fails_quick() {
+    assert_app_preset::<Explicit>(Preset::Quick);
+}
+
+#[test]
+#[ignore = "extensive search: run `just parallel-check-extensive`"]
+#[should_panic(expected = "Deadlock: No thread can run")]
+fn explicit_schedule_fails_extensive() {
+    assert_app_preset::<Explicit>(Preset::Extensive);
 }
 
 fn with_failures(failures: u32) -> CheckOptions {

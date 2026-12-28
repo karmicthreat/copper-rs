@@ -5,6 +5,7 @@
 //! part and the shared part only, so its result is kept and reused in every state that
 //! has both.
 
+use super::Capacity;
 use super::CheckOptions;
 use super::CheckReport;
 use super::RateLimit;
@@ -198,23 +199,53 @@ struct Stored {
     reached: Reached,
 }
 
+/// What the options of a check come down to for one schedule.
+pub(super) struct Bounds<'a> {
+    /// With the window of the check.
+    pub(super) tables: ScheduleTables<'a>,
+    /// [`RateLimit::Configured`] is resolved.
+    pub(super) options: CheckOptions,
+    /// The launch bound in whole cycles.
+    pub(super) copperlists: u64,
+    built_capacity: Capacity,
+}
+
+impl<'a> Bounds<'a> {
+    pub(super) fn new(tables: &ScheduleTables<'a>, options: &CheckOptions) -> CuResult<Self> {
+        let options = CheckOptions {
+            rate_limit: match (options.rate_limit, tables.rate_limited) {
+                (RateLimit::Configured, None) => RateLimit::Both,
+                (RateLimit::Configured, Some(true)) => RateLimit::On,
+                (RateLimit::Configured, Some(false)) => RateLimit::Off,
+                (rate_limit, _) => rate_limit,
+            },
+            ..options.clone()
+        };
+        let per_cycle = u64::from(tables.copperlists_per_cycle);
+        let copperlists = options.copperlists.max(1).div_ceil(per_cycle) * per_cycle;
+        Ok(Self {
+            tables: tables.with_window(options.window, copperlists)?,
+            options,
+            copperlists,
+            built_capacity: tables.capacity(),
+        })
+    }
+}
+
 pub(super) fn explore<L: ScheduleLogic>(
     tables: &ScheduleTables<'_>,
     options: &CheckOptions,
 ) -> CuResult<CheckReport> {
-    let options = &CheckOptions {
-        rate_limit: match (options.rate_limit, tables.rate_limited) {
-            (RateLimit::Configured, None) => RateLimit::Both,
-            (RateLimit::Configured, Some(true)) => RateLimit::On,
-            (RateLimit::Configured, Some(false)) => RateLimit::Off,
-            (rate_limit, _) => rate_limit,
-        },
-        ..options.clone()
-    };
-    let per_cycle = u64::from(tables.copperlists_per_cycle);
-    let copperlists = options.copperlists.max(1).div_ceil(per_cycle) * per_cycle;
-    let built_capacity = tables.capacity();
-    let tables = &tables.with_window(options.window, copperlists)?;
+    explore_within::<L>(&Bounds::new(tables, options)?)
+}
+
+pub(super) fn explore_within<L: ScheduleLogic>(bounds: &Bounds<'_>) -> CuResult<CheckReport> {
+    let &Bounds {
+        ref tables,
+        ref options,
+        copperlists,
+        built_capacity,
+    } = bounds;
     let setup = Setup {
         tables,
         options,

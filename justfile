@@ -226,6 +226,10 @@ test:
 	cargo +stable nextest run --all-targets --workspace {{WORKSPACE_EXCLUDES}}
 	cargo +stable nextest run --no-default-features
 
+# Check the parallel schedules with the extensive searches: minutes, up to 6 GB.
+parallel-check-extensive:
+	cargo +stable test --release -p cu29 --features parallel-rt --test parallel_check -- --ignored --nocapture --test-threads=1 extensive
+
 # Check the large examples from the former extra-examples repo.
 check-extra-examples: check-extra-examples-host check-extra-examples-embedded
 

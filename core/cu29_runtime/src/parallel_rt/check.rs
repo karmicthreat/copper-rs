@@ -8,21 +8,60 @@
 //!
 //! # Application tests
 //!
-//! [`assert_app`] checks the schedule that is compiled into an application: the constant
-//! that its workers and its dispatcher read. Named missions have a type each, such as
-//! `takeoff::App`.
+//! [`assert_app_preset`] checks the schedule that is compiled into an application: the
+//! constant that its workers and its dispatcher read. Named missions have a type each, such
+//! as `takeoff::App`. An application has two tests, one for every test run and one to start
+//! by hand:
 //!
 //! ```ignore
+//! use cu29::parallel_rt::check::{Preset, assert_app_preset};
+//!
 //! #[test]
-//! fn schedule_survives_one_failure() {
-//!     let options = CheckOptions { failures: 1, ..CheckOptions::default() };
-//!     cu29::parallel_rt::check::assert_app::<App>(&options);
+//! fn schedule_passes_the_quick_check() {
+//!     println!("{}", assert_app_preset::<App>(Preset::Quick));
+//! }
+//!
+//! /// Run it with `cargo test --release -- --ignored --nocapture --test-threads=1 extensive`.
+//! #[test]
+//! #[ignore = "extensive search: takes minutes and up to 6 GB"]
+//! fn schedule_passes_the_extensive_check() {
+//!     println!("{}", assert_app_preset::<App>(Preset::Extensive));
 //! }
 //! ```
 //!
 //! Storage, asynchronous output and whether there is a rate target come from the build. A
 //! configuration that is given at startup can add or remove the rate target:
 //! [`RateLimit::Both`] covers that.
+//!
+//! # Presets
+//!
+//! A [`Preset`] is the normal entry point. The size of a search multiplies with every
+//! option and grows about sevenfold per worker, so a preset is a list of searches that are
+//! each large in one direction only. What needs two directions at once, such as a failure
+//! next to an abort in [`Preset::Quick`], is not covered.
+//!
+//! - [`Preset::Quick`] searches runs with one failure and runs with one abort. It fails when
+//!   a search exceeds its budget of 5 million states, which a debug build reaches after
+//!   about 25 seconds. Schedules of up to three workers take about 10 seconds in a debug
+//!   build. One of four workers can take 30 seconds, or a few seconds with optimization,
+//!   and larger ones may not fit.
+//! - [`Preset::Extensive`] adds a failure together with an abort, a window of three, longer
+//!   runs and the built window without faults. Every search can use 40 million states and
+//!   about 6 GB. A search that exceeds this is reported as incomplete and does not fail the
+//!   test, so read the report. A search that an exhaustive one covers is left out.
+//!
+//! [`assert_app`] with [`CheckOptions`] runs one custom search, for example a narrower one
+//! for a schedule that does not fit the quick preset:
+//!
+//! ```ignore
+//! let options = CheckOptions {
+//!     failures: 1,
+//!     aborts: 0,
+//!     outside_parks: false,
+//!     ..CheckOptions::default()
+//! };
+//! assert_app::<App>(&options);
+//! ```
 //!
 //! # Window
 //!
@@ -140,8 +179,18 @@
 mod explore;
 mod lane_model;
 mod model;
+mod preset;
 mod replay;
 mod tables;
+
+pub use preset::LeftOut;
+pub use preset::Preset;
+pub use preset::PresetReport;
+pub use preset::PresetSearch;
+pub use preset::SearchReport;
+pub use preset::assert_app_preset;
+pub use preset::check_app_preset;
+pub use preset::check_schedule_preset;
 
 use super::DispatchCore;
 use super::DispatchEnv;
