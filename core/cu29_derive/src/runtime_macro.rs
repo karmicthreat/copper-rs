@@ -3166,11 +3166,240 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
         } else {
             None
         };
+        let parallel_dispatch_keyframe_field =
+            keyframe_logging_enabled.then(|| quote! { keyframe_interval: u32, });
+        let parallel_dispatch_keyframe_value =
+            keyframe_logging_enabled.then(|| quote! { keyframe_interval, });
+        let parallel_dispatch_keyframe_binding = keyframe_logging_enabled.then(|| {
+            quote! {
+                let keyframe_interval = self.keyframe_interval;
+            }
+        });
+        let parallel_dispatch_env_tokens = lane_executor_tokens.as_ref().map(|lane| {
+            let lane_completion_ready = &lane.completion_ready;
+            let lane_max_in_flight = &lane.max_in_flight;
+            quote! {
+                /// What the dispatcher of this mission reads and acts on.
+                struct ParallelDispatchEnv<'a, F: FnMut() -> bool> {
+                    clock: &'a RobotClock,
+                    instance_id: u32,
+                    subsystem_code: u16,
+                    logger_runtime: &'a cu29::prelude::LoggerRuntime,
+                    monitor: &'a #monitor_type,
+                    cl_manager: &'a mut cu29::curuntime::CopperListsManager<
+                        CuStampedDataSet,
+                        #copperlist_count_tokens,
+                    >,
+                    parallel_rt: &'a cu29::parallel_rt::ParallelRt<#copperlist_count_tokens>,
+                    lanes: &'a cu29::parallel_rt::LaneExecutor,
+                    reservations: &'a mut cu29::arena::DispatchSlots<CuStampedDataSet>,
+                    in_flight_slots: &'a mut [Option<cu29::arena::CuSlotLease<CuStampedDataSet>>],
+                    limiter: Option<cu29::curuntime::LoopRateLimiter>,
+                    output_slot_wait: cu29::curuntime::OutputSlotWait,
+                    output_slot_waits: Vec<cu29::clock::CuDuration>,
+                    #parallel_dispatch_keyframe_field
+                    should_stop: &'a mut F,
+                    fatal_error: Option<CuError>,
+                }
+
+                impl<F: FnMut() -> bool> cu29::parallel_rt::DispatchEnv
+                    for ParallelDispatchEnv<'_, F>
+                {
+                    #[inline]
+                    fn progress_generation(&mut self) -> u64 {
+                        self.lanes.progress_generation()
+                    }
+
+                    #[inline]
+                    fn try_reclaim_storage(&mut self) -> CuResult<bool> {
+                        let Some(recycled) = self.cl_manager.try_reclaim_slot()? else {
+                            return Ok(false);
+                        };
+                        self.reservations.recycle(recycled);
+                        Ok(true)
+                    }
+
+                    #[inline]
+                    fn take_failure(&mut self) -> Option<u64> {
+                        let (clid, error) = self.lanes.take_failure()?;
+                        self.fatal_error = Some(error);
+                        Some(clid)
+                    }
+
+                    #[inline]
+                    fn completion_ready(&mut self, next_commit_clid: u64) -> bool {
+                        let lanes = self.lanes;
+                        #lane_completion_ready
+                    }
+
+                    #[inline]
+                    fn commit_in_sync(&mut self, clid: u64) -> bool {
+                        if self.parallel_rt.current_commit_clid() != clid {
+                            self.fatal_error = Some(CuError::from(
+                                "Parallel commit checkpoint out of sync",
+                            ));
+                            return false;
+                        }
+                        true
+                    }
+
+                    #[inline]
+                    fn commit(&mut self, clid: u64) -> CuResult<()> {
+                        let monitor = self.monitor;
+                        let cl_manager = &mut *self.cl_manager;
+                        let slot = (clid % #lane_max_in_flight as u64) as usize;
+                        let culist = self.in_flight_slots[slot]
+                            .as_mut()
+                            .expect("completed CopperList slot");
+                        debug_assert_eq!(culist.id, clid);
+                        let outcome = self.lanes.completion_outcome(clid)?;
+                        let mut commit_ctx = cu29::context::CuContext::from_runtime_metadata(
+                            self.clock.clone(), clid, self.instance_id, self.subsystem_code,
+                            TASK_IDS,
+                        ).with_logger(self.logger_runtime);
+                        commit_ctx.clear_current_component();
+                        commit_ctx.clear_current_task();
+                        let monitor_result = monitor.process_copperlist(
+                            &commit_ctx,
+                            MONITOR_LAYOUT.view(&collect_metadata(culist)),
+                        );
+                        if outcome == cu29::curuntime::ProcessStepOutcome::AbortCopperList {
+                            if let Some(keyframe) = culist.keyframe_mut() {
+                                keyframe.discard_distributed();
+                            }
+                        } else {
+                            #(#preprocess_logging_calls)*
+                        }
+                        let culist = self.in_flight_slots[slot].take().expect("completed CopperList slot");
+                        if let cu29::curuntime::OwnedCopperListSubmission::Recycled(culist) =
+                            cl_manager.submit_slot(culist)?
+                        {
+                            self.reservations.recycle(culist);
+                        }
+                        monitor_result?;
+                        if outcome == cu29::curuntime::ProcessStepOutcome::Continue {
+                            let (keyframe_bytes, dropped_keyframes_total) = #parallel_keyframe_finish;
+                            monitor.observe_copperlist_io(cu29::monitoring::CopperListIoStats {
+                                raw_culist_bytes: core::mem::size_of::<CuList>() as u64
+                                    + cl_manager.last_handle_bytes,
+                                handle_bytes: cl_manager.last_handle_bytes,
+                                encoded_culist_bytes: cl_manager.last_encoded_bytes,
+                                keyframe_bytes,
+                                structured_log_bytes_total: self.logger_runtime.bytes_total(),
+                                culistid: clid,
+                                dropped_copperlists_total: cl_manager.dropped_copperlists_total(),
+                                dropped_keyframes_total,
+                                output_slot_wait: self.output_slot_waits[slot],
+                            });
+                        }
+                        Ok(())
+                    }
+
+                    #[inline]
+                    fn release_commit(&mut self, next_clid: u64) {
+                        self.parallel_rt.release_commit(next_clid);
+                    }
+
+                    #[inline]
+                    fn stop_requested(&mut self) -> cu29::parallel_rt::StopRequest {
+                        if !(#shutdown_requested || (self.should_stop)()) {
+                            return cu29::parallel_rt::StopRequest::None;
+                        }
+                        // Read again: a signal can arrive while the caller is asked.
+                        if #shutdown_requested {
+                            cu29::parallel_rt::StopRequest::Shutdown
+                        } else {
+                            cu29::parallel_rt::StopRequest::Requested
+                        }
+                    }
+
+                    #[inline]
+                    fn stop_admitting(&mut self) {
+                        self.lanes.stop_admitting();
+                    }
+
+                    #[inline]
+                    fn deadline_remaining(&mut self) -> Option<cu29::clock::CuDuration> {
+                        self.limiter
+                            .as_ref()
+                            .and_then(|limiter| limiter.remaining(self.clock))
+                    }
+
+                    #[inline]
+                    fn try_launch(&mut self, clid: u64) -> CuResult<bool> {
+                        let Some(mut culist) = self.reservations.try_admit()? else {
+                            return Ok(false);
+                        };
+                        let clock = self.clock;
+                        #parallel_dispatch_keyframe_binding
+                        #parallel_keyframe_reset
+                        culist.start_processing();
+                        let culist_ptr = culist.as_ptr().cast::<u8>();
+                        #parallel_keyframe_capture
+                        let index = (clid % #lane_max_in_flight as u64) as usize;
+                        self.output_slot_waits[index] =
+                            self.output_slot_wait.take_for_launch(self.limiter.as_ref());
+                        self.in_flight_slots[index] = Some(culist);
+                        self.lanes.admit_with_keyframe(clid, culist_ptr, keyframe_ptr, keyframe_len);
+                        self.cl_manager.note_admission(clid + 1);
+                        Ok(true)
+                    }
+
+                    #[inline]
+                    fn record_tick(&mut self, clid: u64, overran: bool) {
+                        if let Some(limiter) = self.limiter.as_mut() {
+                            let tick = limiter.record_tick(self.clock, overran);
+                            self.monitor.observe_loop_tick(clid, tick);
+                        }
+                    }
+
+                    #[inline]
+                    fn has_pending_storage(&mut self) -> bool {
+                        self.cl_manager.has_pending_slots()
+                    }
+
+                    #[inline]
+                    fn wait_reclaim_storage(&mut self) -> CuResult<()> {
+                        self.output_slot_wait.slot_wait_started(self.clock);
+                        self.reservations.recycle(self.cl_manager.wait_reclaim_slot()?);
+                        self.output_slot_wait.slot_returned(self.clock);
+                        Ok(())
+                    }
+
+                    #[inline]
+                    fn discard_output_slot_wait(&mut self) {
+                        self.output_slot_wait.discard();
+                    }
+
+                    #[inline]
+                    fn wait_for_progress(
+                        &mut self,
+                        observed: u64,
+                        wait: cu29::parallel_rt::WaitFor,
+                    ) {
+                        let timeout = match wait {
+                            cu29::parallel_rt::WaitFor::Progress => None,
+                            cu29::parallel_rt::WaitFor::Deadline(remaining) => {
+                                Some(std::time::Duration::from(remaining))
+                            }
+                        };
+                        self.lanes.wait_for_progress(observed, timeout);
+                    }
+
+                    #[inline]
+                    fn deadline_ready(&mut self) -> bool {
+                        self.limiter
+                            .as_ref()
+                            .is_some_and(|limiter| limiter.is_ready(self.clock))
+                    }
+                }
+            }
+        });
         let make_run_body = |managed: bool| if let Some(lane) = &lane_executor_tokens {
             let LaneExecutorTokens {
                 worker_spawns: lane_worker_spawns,
                 dispatcher_scheduling: lane_dispatcher_scheduling,
-                completion_ready: lane_completion_ready,
+                completion_ready: _,
                 copperlists_per_cycle: lane_copperlists_per_cycle,
                 max_in_flight: lane_max_in_flight,
                 workers: lane_workers,
@@ -3181,7 +3410,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
             });
             let owner_state = (!managed).then(|| quote! {
                 let mut tasks_started = false;
-                let should_stop = || false;
+                let mut should_stop = || false;
             });
             let finish = if managed {
                 quote! { result.map(|()| exit) }
@@ -3250,177 +3479,43 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                         let cl_manager = &mut runtime.copperlists_manager;
                         let parallel_rt = &runtime.parallel_rt;
 
-                        let mut dispatch_limiter = runtime
+                        let dispatch_limiter = runtime
                         .runtime_config
                         .rate_target_hz
                         .map(|rate| cu29::curuntime::LoopRateLimiter::from_rate_target_hz(rate, clock))
                         .transpose()?;
-                    let mut output_slot_wait = cu29::curuntime::OutputSlotWait::default();
-                    let mut output_slot_waits = vec![cu29::clock::CuDuration::MIN; max_in_flight];
-                    let mut in_flight = 0usize;
-                    // The rate deadline passed while it was all the next launch waited for.
-                    let mut waited_for_deadline = false;
-                    let mut stop_launching = false;
-                    let mut next_launch_clid = start_clid;
-                    let mut next_commit_clid = start_clid;
-                    let mut fatal_error: Option<CuError> = None;
-                    let mut failed_clid: Option<u64> = None;
-
-                    loop {
-                        let observed_progress = lanes.progress_generation();
-                        while let Some(recycled) = cl_manager.try_reclaim_slot()? {
-                            reservations.recycle(recycled);
-                        }
-                        if let Some((clid, error)) = lanes.take_failure() {
-                            fatal_error = Some(error);
-                            failed_clid = Some(clid);
-                            stop_launching = true;
-                        }
-
-                        while in_flight > 0
-                            && failed_clid.is_none_or(|clid| next_commit_clid < clid)
-                            && #lane_completion_ready
-                        {
-                            if parallel_rt.current_commit_clid() != next_commit_clid {
-                                fatal_error = Some(CuError::from(
-                                    "Parallel commit checkpoint out of sync",
-                                ));
-                                stop_launching = true;
-                                break;
-                            }
-                            let slot = (next_commit_clid % max_in_flight as u64) as usize;
-                            let culist = in_flight_slots[slot]
-                                .as_mut()
-                                .expect("completed CopperList slot");
-                            let clid = next_commit_clid;
-                            debug_assert_eq!(culist.id, clid);
-                            let outcome = lanes.completion_outcome(clid)?;
-                            let mut commit_ctx = cu29::context::CuContext::from_runtime_metadata(
-                                clock.clone(), clid, instance_id, subsystem_code,
-                                #mission_mod::TASK_IDS,
-                            ).with_logger(&self.logger_runtime);
-                            commit_ctx.clear_current_component();
-                            commit_ctx.clear_current_task();
-                            let monitor_result = monitor.process_copperlist(
-                                &commit_ctx,
-                                #mission_mod::MONITOR_LAYOUT.view(
-                                    &#mission_mod::collect_metadata(culist),
-                                ),
-                            );
-                            if outcome == cu29::curuntime::ProcessStepOutcome::AbortCopperList {
-                                if let Some(keyframe) = culist.keyframe_mut() {
-                                    keyframe.discard_distributed();
-                                }
-                            } else {
-                                #(#preprocess_logging_calls)*
-                            }
-                            let culist = in_flight_slots[slot].take().expect("completed CopperList slot");
-                            if let cu29::curuntime::OwnedCopperListSubmission::Recycled(culist) =
-                                cl_manager.submit_slot(culist)?
-                            {
-                                reservations.recycle(culist);
-                            }
-                            monitor_result?;
-                            if outcome == cu29::curuntime::ProcessStepOutcome::Continue {
-                                let (keyframe_bytes, dropped_keyframes_total) = #parallel_keyframe_finish;
-                                monitor.observe_copperlist_io(cu29::monitoring::CopperListIoStats {
-                                    raw_culist_bytes: core::mem::size_of::<CuList>() as u64
-                                        + cl_manager.last_handle_bytes,
-                                    handle_bytes: cl_manager.last_handle_bytes,
-                                    encoded_culist_bytes: cl_manager.last_encoded_bytes,
-                                    keyframe_bytes,
-                                    structured_log_bytes_total: self.logger_runtime.bytes_total(),
-                                    culistid: clid,
-                                    dropped_copperlists_total: cl_manager.dropped_copperlists_total(),
-                                    dropped_keyframes_total,
-                                    output_slot_wait: output_slot_waits[slot],
-                                });
-                            }
-                            parallel_rt.release_commit(clid + 1);
-                            next_commit_clid += 1;
-                            in_flight -= 1;
-                        }
-
-                        if fatal_error.is_some()
-                            && failed_clid.is_none_or(|clid| next_commit_clid >= clid)
-                        {
-                            break;
-                        }
-
-                        if !stop_launching
-                            && (next_launch_clid - start_clid).is_multiple_of(copperlists_per_cycle)
-                            && (#shutdown_requested || should_stop())
-                        {
-                            if #shutdown_requested { exit = cu29::app::CuRunExit::Shutdown; }
-                            stop_launching = true;
-                            lanes.stop_admitting();
-                        }
-                        let mut waiting_for_storage = false;
-                        // One clock read decides both the launch and the wait timeout. `None`
-                        // allows a launch now, so if none happens, a worker will end the wait.
-                        // A second read could return `None` with nothing in flight.
-                        let until_deadline = dispatch_limiter
-                            .as_ref()
-                            .and_then(|limiter| limiter.remaining(clock));
-                        if !stop_launching && in_flight < max_in_flight && until_deadline.is_none() {
-                            let clid = next_launch_clid;
-                            if let Some(mut culist) = reservations.try_admit()? {
-                                #parallel_keyframe_reset
-                                culist.start_processing();
-                                let culist_ptr = culist.as_ptr().cast::<u8>();
-                                #parallel_keyframe_capture
-                                let index = (clid % max_in_flight as u64) as usize;
-                                output_slot_waits[index] =
-                                    output_slot_wait.take_for_launch(dispatch_limiter.as_ref());
-                                in_flight_slots[index] = Some(culist);
-                                lanes.admit_with_keyframe(clid, culist_ptr, keyframe_ptr, keyframe_len);
-                                cl_manager.note_admission(clid + 1);
-                                next_launch_clid += 1;
-                                in_flight += 1;
-                                if let Some(limiter) = dispatch_limiter.as_mut() {
-                                    let tick = limiter.record_tick(clock, !waited_for_deadline);
-                                    waited_for_deadline = false;
-                                    monitor.observe_loop_tick(clid, tick);
-                                }
-                                continue;
-                            }
-                            waiting_for_storage = true;
-                            waited_for_deadline = false;
-                        }
-
-                        if in_flight == 0 {
-                            if stop_launching || fatal_error.is_some() {
-                                break;
-                            }
-                        }
-                        if waiting_for_storage && cl_manager.has_pending_slots() {
-                            output_slot_wait.slot_wait_started(clock);
-                            reservations.recycle(cl_manager.wait_reclaim_slot()?);
-                            output_slot_wait.slot_returned(clock);
-                            continue;
-                        }
-                        // From here the launch waits on execution, for capacity or for
-                        // storage only in-flight CopperLists hold, so output is not what
-                        // holds it back.
-                        if in_flight >= max_in_flight || waiting_for_storage {
-                            output_slot_wait.discard();
-                        }
-                        let timeout = if stop_launching {
-                            None
-                        } else {
-                            until_deadline.map(std::time::Duration::from)
+                        let mut env = #mission_mod::ParallelDispatchEnv {
+                            clock,
+                            instance_id,
+                            subsystem_code,
+                            logger_runtime,
+                            monitor,
+                            cl_manager,
+                            parallel_rt,
+                            lanes: &lanes,
+                            reservations: &mut reservations,
+                            in_flight_slots: &mut in_flight_slots,
+                            limiter: dispatch_limiter,
+                            output_slot_wait: cu29::curuntime::OutputSlotWait::default(),
+                            output_slot_waits: vec![cu29::clock::CuDuration::MIN; max_in_flight],
+                            #parallel_dispatch_keyframe_value
+                            should_stop: &mut should_stop,
+                            fatal_error: None,
                         };
-                        lanes.wait_for_progress(observed_progress, timeout);
-                        // Checked after the wait: a CopperList that completes before the
-                        // deadline ends the wait early, and committing it can still overrun.
-                        waited_for_deadline = timeout.is_some()
-                            && in_flight < max_in_flight
-                            && dispatch_limiter
-                                .as_ref()
-                                .is_some_and(|limiter| limiter.is_ready(clock));
-                    }
+                        let mut dispatch = cu29::parallel_rt::DispatchCore::new(
+                            start_clid, max_in_flight, copperlists_per_cycle,
+                        );
+                        loop {
+                            match cu29::parallel_rt::DispatchCore::pass(&mut dispatch, &mut env)? {
+                                cu29::parallel_rt::DispatchPass::Continue => {}
+                                cu29::parallel_rt::DispatchPass::Exit => break,
+                            }
+                        }
+                        if dispatch.stop_request() == cu29::parallel_rt::StopRequest::Shutdown {
+                            exit = cu29::app::CuRunExit::Shutdown;
+                        }
 
-                        fatal_error.map_or(Ok(()), Err)
+                        env.fatal_error.map_or(Ok(()), Err)
                     })).unwrap_or_else(|panic| Err(CuError::from(
                         cu29::monitoring::panic_payload_to_string(panic.as_ref())
                     )));
@@ -5778,6 +5873,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
 
                 #culist_support
                 #parallel_rt_support_tokens
+                #parallel_dispatch_env_tokens
 
                 #tasks_instanciator
                 #thread_pools_instanciator

@@ -18,6 +18,8 @@ use cu29_traits::{CuError, CuResult};
 
 mod distributed;
 pub use distributed::{DistributedSchedule, validate_copperlist_capacity};
+#[doc(hidden)]
+pub use distributed::{ScheduledStep, StepWait};
 mod explicit_schedule;
 pub use explicit_schedule::CuPlan;
 pub use explicit_schedule::ExplicitSchedule;

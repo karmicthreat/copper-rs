@@ -1,0 +1,455 @@
+//! Decisions of the parallel workers.
+//!
+//! [`run_worker_step`] runs one step of a worker's schedule. It reads and changes the
+//! shared lane state only through [`WorkerLanes`]. The generated workers call it with
+//! constant steps and the stage of each step.
+
+use super::LaneExecutor;
+use super::ProcessStepOutcome;
+use super::ProcessStepResult;
+use crate::planner::StepWait;
+use cu29_traits::CuError;
+
+/// Whether the worker runs its next step.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkerPass {
+    Continue,
+    Exit,
+}
+
+/// Lane state shared by the dispatcher and the workers.
+///
+/// Each method is one call to [`LaneExecutor`], which can hold several atomic
+/// operations. [`run_worker_step`] calls them in declaration order; other threads can
+/// run between two calls.
+#[doc(hidden)]
+pub trait WorkerLanes {
+    /// Blocks until `clid` is admitted and returns its CopperList, or `None` when it
+    /// will not be admitted.
+    fn wait_admitted(&self, clid: u64) -> Option<*mut u8>;
+
+    /// Blocks until `worker` published `target`, or returns `false` on shutdown.
+    fn wait_progress(&self, worker: usize, target: u64) -> bool;
+
+    /// Whether the workers have to leave without finishing admitted CopperLists.
+    fn is_shut_down(&self) -> bool;
+
+    /// Whether an earlier step aborted `clid`.
+    fn is_aborted(&self, clid: u64) -> bool;
+
+    /// Makes the remaining steps of `clid` skip their stage.
+    fn abort(&self, clid: u64);
+
+    /// Reports the failure of `clid` to the dispatcher and stops admission.
+    fn publish_error(&self, clid: u64, error: CuError);
+
+    /// Publishes the progress of `worker` and wakes the workers that wait for it, and
+    /// the dispatcher when the step is `terminal`.
+    fn publish_progress(
+        &self,
+        worker: usize,
+        progress: u64,
+        dependent_workers: &[usize],
+        terminal: bool,
+    );
+}
+
+impl WorkerLanes for LaneExecutor {
+    #[inline]
+    fn wait_admitted(&self, clid: u64) -> Option<*mut u8> {
+        LaneExecutor::wait_admitted(self, clid)
+    }
+
+    #[inline]
+    fn wait_progress(&self, worker: usize, target: u64) -> bool {
+        LaneExecutor::wait_progress(self, worker, target)
+    }
+
+    #[inline]
+    fn is_shut_down(&self) -> bool {
+        LaneExecutor::is_shut_down(self)
+    }
+
+    #[inline]
+    fn is_aborted(&self, clid: u64) -> bool {
+        LaneExecutor::is_aborted(self, clid)
+    }
+
+    #[inline]
+    fn abort(&self, clid: u64) {
+        LaneExecutor::abort(self, clid);
+    }
+
+    #[inline]
+    fn publish_error(&self, clid: u64, error: CuError) {
+        LaneExecutor::publish_error(self, clid, error);
+    }
+
+    #[inline]
+    fn publish_progress(
+        &self,
+        worker: usize,
+        progress: u64,
+        dependent_workers: &[usize],
+        terminal: bool,
+    ) {
+        LaneExecutor::publish_progress(self, worker, progress, dependent_workers, terminal);
+    }
+}
+
+/// One step of a worker, the same in every cycle.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerStep<'a> {
+    pub copperlists_per_cycle: u64,
+    /// CopperList of the step within its cycle.
+    pub copperlist_offset: u64,
+    pub waits: &'a [StepWait],
+    /// `None` when neither a worker nor the dispatcher waits for this step.
+    pub publish: Option<StepPublish<'a>>,
+}
+
+/// Progress that a worker publishes after a step.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StepPublish<'a> {
+    pub worker: usize,
+    /// Progress of the worker per cycle.
+    pub worker_length: u64,
+    /// Progress of the step within its cycle.
+    pub progress: u64,
+    pub dependent_workers: &'a [usize],
+    /// The step is the worker's last one for its CopperList.
+    pub terminal: bool,
+}
+
+/// Runs `step` in `cycle`. `run_stage` gets the CopperList id and its storage, and
+/// turns a panic of the stage into an error.
+#[doc(hidden)]
+#[inline]
+pub fn run_worker_step<L, S>(
+    lanes: &L,
+    step: &WorkerStep<'_>,
+    first_clid: u64,
+    cycle: u64,
+    run_stage: S,
+) -> WorkerPass
+where
+    L: WorkerLanes,
+    S: FnOnce(u64, *mut u8) -> ProcessStepResult,
+{
+    let clid = first_clid + cycle * step.copperlists_per_cycle + step.copperlist_offset;
+    let Some(culist) = lanes.wait_admitted(clid) else {
+        return WorkerPass::Exit;
+    };
+    for wait in step.waits {
+        if cycle >= wait.lag {
+            let target = (cycle - wait.lag) * wait.from_length + wait.from_progress;
+            if !lanes.wait_progress(wait.from_worker, target) {
+                return WorkerPass::Exit;
+            }
+        }
+    }
+    if lanes.is_shut_down() {
+        return WorkerPass::Exit;
+    }
+    let outcome = if lanes.is_aborted(clid) {
+        Ok(ProcessStepOutcome::Continue)
+    } else {
+        run_stage(clid, culist)
+    };
+    match outcome {
+        Ok(ProcessStepOutcome::Continue) => {}
+        Ok(ProcessStepOutcome::AbortCopperList) => lanes.abort(clid),
+        Err(error) => {
+            lanes.publish_error(clid, error);
+            return WorkerPass::Exit;
+        }
+    }
+    if let Some(publish) = &step.publish {
+        lanes.publish_progress(
+            publish.worker,
+            cycle * publish.worker_length + publish.progress,
+            publish.dependent_workers,
+            publish.terminal,
+        );
+    }
+    WorkerPass::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Call {
+        WaitAdmitted(u64),
+        WaitProgress(usize, u64),
+        IsShutDown,
+        IsAborted(u64),
+        Stage(u64),
+        Abort(u64),
+        PublishError(u64, String),
+        PublishProgress(usize, u64, Vec<usize>, bool),
+    }
+
+    /// Answers from its fields and records every call.
+    struct ScriptedLanes {
+        calls: RefCell<Vec<Call>>,
+        admitted: bool,
+        /// The worker whose progress never arrives.
+        stalled_worker: Option<usize>,
+        shut_down: bool,
+        aborted: bool,
+    }
+
+    impl Default for ScriptedLanes {
+        fn default() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                admitted: true,
+                stalled_worker: None,
+                shut_down: false,
+                aborted: false,
+            }
+        }
+    }
+
+    impl ScriptedLanes {
+        fn record(&self, call: Call) {
+            self.calls.borrow_mut().push(call);
+        }
+
+        /// Runs `step` from CopperList 10 with a stage that returns `outcome`.
+        fn run(
+            &self,
+            step: &WorkerStep<'_>,
+            cycle: u64,
+            outcome: ProcessStepResult,
+        ) -> (WorkerPass, Vec<Call>) {
+            let pass = run_worker_step(self, step, 10, cycle, |clid, culist| {
+                assert_eq!(culist, storage(clid));
+                self.record(Call::Stage(clid));
+                outcome
+            });
+            (pass, self.calls.take())
+        }
+    }
+
+    /// A distinct address per CopperList. Nothing reads it.
+    fn storage(clid: u64) -> *mut u8 {
+        core::ptr::without_provenance_mut(clid as usize)
+    }
+
+    impl WorkerLanes for ScriptedLanes {
+        fn wait_admitted(&self, clid: u64) -> Option<*mut u8> {
+            self.record(Call::WaitAdmitted(clid));
+            self.admitted.then(|| storage(clid))
+        }
+
+        fn wait_progress(&self, worker: usize, target: u64) -> bool {
+            self.record(Call::WaitProgress(worker, target));
+            self.stalled_worker != Some(worker)
+        }
+
+        fn is_shut_down(&self) -> bool {
+            self.record(Call::IsShutDown);
+            self.shut_down
+        }
+
+        fn is_aborted(&self, clid: u64) -> bool {
+            self.record(Call::IsAborted(clid));
+            self.aborted
+        }
+
+        fn abort(&self, clid: u64) {
+            self.record(Call::Abort(clid));
+        }
+
+        fn publish_error(&self, clid: u64, error: CuError) {
+            self.record(Call::PublishError(clid, error.to_string()));
+        }
+
+        fn publish_progress(
+            &self,
+            worker: usize,
+            progress: u64,
+            dependent_workers: &[usize],
+            terminal: bool,
+        ) {
+            self.record(Call::PublishProgress(
+                worker,
+                progress,
+                dependent_workers.to_vec(),
+                terminal,
+            ));
+        }
+    }
+
+    /// The second of three steps of worker 1, on the second CopperList of a cycle.
+    const STEP: WorkerStep<'static> = WorkerStep {
+        copperlists_per_cycle: 2,
+        copperlist_offset: 1,
+        waits: &[
+            StepWait {
+                from_worker: 0,
+                from_length: 4,
+                from_progress: 3,
+                lag: 0,
+            },
+            StepWait {
+                from_worker: 2,
+                from_length: 5,
+                from_progress: 1,
+                lag: 2,
+            },
+        ],
+        publish: Some(StepPublish {
+            worker: 1,
+            worker_length: 3,
+            progress: 2,
+            dependent_workers: &[0, 2],
+            terminal: true,
+        }),
+    };
+
+    fn published(cycle: u64) -> Call {
+        Call::PublishProgress(1, cycle * 3 + 2, [0, 2].to_vec(), true)
+    }
+
+    #[test]
+    fn test_step_call_order() {
+        let (pass, calls) =
+            ScriptedLanes::default().run(&STEP, 7, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Continue);
+        assert_eq!(
+            calls,
+            [
+                Call::WaitAdmitted(25),
+                Call::WaitProgress(0, 31),
+                Call::WaitProgress(2, 26),
+                Call::IsShutDown,
+                Call::IsAborted(25),
+                Call::Stage(25),
+                published(7),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lagged_wait_starts_at_its_lag() {
+        let lanes = ScriptedLanes::default();
+        for (cycle, target) in [(0, None), (1, None), (2, Some(1)), (3, Some(6))] {
+            let (_, calls) = lanes.run(&STEP, cycle, Ok(ProcessStepOutcome::Continue));
+            assert!(calls.contains(&Call::WaitProgress(0, cycle * 4 + 3)));
+            let lagged = calls.iter().find_map(|call| match call {
+                Call::WaitProgress(2, target) => Some(*target),
+                _ => None,
+            });
+            assert_eq!(lagged, target, "cycle {cycle}");
+        }
+    }
+
+    #[test]
+    fn test_refused_admission_exits_before_the_stage() {
+        let lanes = ScriptedLanes {
+            admitted: false,
+            ..Default::default()
+        };
+        let (pass, calls) = lanes.run(&STEP, 0, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Exit);
+        assert_eq!(calls, [Call::WaitAdmitted(11)]);
+    }
+
+    #[test]
+    fn test_failed_dependency_wait_exits() {
+        let lanes = ScriptedLanes {
+            stalled_worker: Some(0),
+            ..Default::default()
+        };
+        let (pass, calls) = lanes.run(&STEP, 2, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Exit);
+        assert_eq!(calls, [Call::WaitAdmitted(15), Call::WaitProgress(0, 11)]);
+    }
+
+    #[test]
+    fn test_shutdown_exits_before_the_stage() {
+        let lanes = ScriptedLanes {
+            shut_down: true,
+            ..Default::default()
+        };
+        let (pass, calls) = lanes.run(&STEP, 0, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Exit);
+        assert_eq!(
+            calls,
+            [
+                Call::WaitAdmitted(11),
+                Call::WaitProgress(0, 3),
+                Call::IsShutDown
+            ]
+        );
+    }
+
+    #[test]
+    fn test_aborted_copperlist_skips_the_stage_and_publishes() {
+        let lanes = ScriptedLanes {
+            aborted: true,
+            ..Default::default()
+        };
+        let (pass, calls) = lanes.run(&STEP, 0, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Continue);
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [Call::IsAborted(11), published(0)]
+        );
+    }
+
+    #[test]
+    fn test_stage_abort_is_recorded_before_progress() {
+        let (pass, calls) =
+            ScriptedLanes::default().run(&STEP, 0, Ok(ProcessStepOutcome::AbortCopperList));
+        assert_eq!(pass, WorkerPass::Continue);
+        assert_eq!(
+            calls[calls.len() - 3..],
+            [Call::Stage(11), Call::Abort(11), published(0)]
+        );
+    }
+
+    #[test]
+    fn test_stage_error_exits_without_publishing_progress() {
+        let error = CuError::from("stage failed");
+        let message = error.to_string();
+        let (pass, calls) = ScriptedLanes::default().run(&STEP, 0, Err(error));
+        assert_eq!(pass, WorkerPass::Exit);
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [Call::Stage(11), Call::PublishError(11, message)]
+        );
+    }
+
+    #[test]
+    fn test_step_nothing_waits_for_does_not_publish() {
+        let step = WorkerStep {
+            waits: &[],
+            publish: None,
+            ..STEP
+        };
+        let (pass, calls) =
+            ScriptedLanes::default().run(&step, 0, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Continue);
+        assert_eq!(
+            calls,
+            [
+                Call::WaitAdmitted(11),
+                Call::IsShutDown,
+                Call::IsAborted(11),
+                Call::Stage(11)
+            ]
+        );
+    }
+}

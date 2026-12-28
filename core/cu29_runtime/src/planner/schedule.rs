@@ -921,6 +921,8 @@ mod tests {
     use crate::planner::DistributedSchedule;
     use crate::planner::ExplicitSchedule;
     use crate::planner::LaneOccurrence;
+    use crate::planner::ScheduledStep;
+    use crate::planner::StepWait;
     use crate::planner::assemble_runtime_plan_for_mission;
 
     fn chain() -> CuConfig {
@@ -1214,6 +1216,74 @@ mod tests {
         );
         assert_eq!(lanes.workers[0].occurrences, [0, 2]);
         assert_eq!(lanes.workers[1].occurrences, [1, 3]);
+    }
+
+    #[test]
+    fn worker_steps_carry_cross_worker_waits_and_cycle_lags() {
+        let (mut config, mut plan) = two_cl_pipeline();
+        let mission = plan.missions.get_mut("default").unwrap();
+        mission.workers = vec![worker(0, vec![0, 3]), worker(1, vec![2, 1])];
+        mission
+            .dependencies
+            .extend(
+                [(0, 2, 0), (1, 3, 0), (2, 0, 1), (3, 1, 1)].map(|(from, to, cycle_lag)| {
+                    CuPlanDependency {
+                        from,
+                        to,
+                        cycle_lag,
+                    }
+                }),
+            );
+        ExplicitSchedule::new(plan).apply(&mut config).unwrap();
+        let assembled =
+            assemble_runtime_plan_for_mission(&config, config.get_graph(None).unwrap(), "default")
+                .unwrap();
+        let schedule = DistributedSchedule::from_assembled(&assembled).unwrap();
+
+        // Each worker runs two steps per cycle, and both wait only on the other worker.
+        let wait = |from_worker, from_progress, lag| StepWait {
+            from_worker,
+            from_length: 2,
+            from_progress,
+            lag,
+        };
+        let step = |stage, copperlist_offset, waits, progress, dependent| ScheduledStep {
+            stage,
+            copperlist_offset,
+            waits,
+            progress,
+            dependent_workers: vec![dependent],
+            terminal: true,
+        };
+        assert_eq!(
+            schedule.worker_steps().unwrap(),
+            [
+                vec![
+                    step(0, 0, vec![wait(1, 1, 1)], 1, 1),
+                    step(1, 1, vec![wait(1, 1, 0), wait(1, 2, 0)], 2, 1),
+                ],
+                vec![
+                    step(0, 1, vec![wait(0, 1, 0)], 1, 0),
+                    step(1, 0, vec![wait(0, 1, 0), wait(0, 2, 1)], 2, 0),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_steps_publish_only_what_is_waited_for() {
+        let config = chain();
+        let assembled =
+            assemble_runtime_plan_for_mission(&config, config.get_graph(None).unwrap(), "default")
+                .unwrap();
+        let schedule = DistributedSchedule::from_assembled(&assembled).unwrap();
+        let publishes: Vec<Vec<bool>> = schedule
+            .worker_steps()
+            .unwrap()
+            .iter()
+            .map(|steps| steps.iter().map(ScheduledStep::publishes).collect())
+            .collect();
+        assert_eq!(publishes, [[false, true]]);
     }
 
     #[test]

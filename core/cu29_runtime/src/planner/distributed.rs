@@ -10,6 +10,7 @@ use crate::curuntime::CuExecutionStep;
 use crate::curuntime::CuExecutionUnit;
 use crate::curuntime::CuStepPhase;
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -36,6 +37,43 @@ pub struct DistributedSchedule {
     pub progress: Vec<u64>,
     pub worker_lengths: Vec<u64>,
     pub completion: Vec<Vec<(usize, u64)>>,
+}
+
+/// Progress of another worker that a step waits for.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StepWait {
+    pub from_worker: usize,
+    /// Progress of `from_worker` per cycle.
+    pub from_length: u64,
+    /// Progress of the awaited step within its cycle.
+    pub from_progress: u64,
+    /// How many cycles earlier the awaited step runs.
+    pub lag: u64,
+}
+
+/// One executable step of a worker, the same in every cycle.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledStep {
+    /// Index of the generated stage to run.
+    pub stage: usize,
+    /// CopperList of the step within its cycle.
+    pub copperlist_offset: u64,
+    pub waits: Vec<StepWait>,
+    /// Progress of the worker within its cycle once the step is done.
+    pub progress: u64,
+    /// Workers that wait for this step, in ascending order.
+    pub dependent_workers: Vec<usize>,
+    /// The step is the worker's last one for its CopperList.
+    pub terminal: bool,
+}
+
+impl ScheduledStep {
+    /// Whether another worker or the dispatcher waits for this step.
+    pub fn publishes(&self) -> bool {
+        !self.dependent_workers.is_empty() || self.terminal
+    }
 }
 
 impl DistributedSchedule {
@@ -105,6 +143,57 @@ impl DistributedSchedule {
         )?;
         self.storage_slots = slots;
         Ok(self)
+    }
+
+    /// The executable steps of each worker, in execution order. Refine steps run in
+    /// the stage of their base step.
+    pub fn worker_steps(&self) -> CuResult<Vec<Vec<ScheduledStep>>> {
+        self.plan
+            .workers
+            .iter()
+            .map(|worker| {
+                worker
+                    .occurrences
+                    .iter()
+                    .filter(|&&index| self.base_of[index].is_none())
+                    .map(|&index| self.scheduled_step(index))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn scheduled_step(&self, index: usize) -> CuResult<ScheduledStep> {
+        let occurrence = self.plan.occurrences[index];
+        let stage = self.stage_of_step[occurrence.step]
+            .ok_or_else(|| CuError::from("Executable occurrence has no generated stage"))?;
+        let waits = self
+            .dependencies
+            .iter()
+            .filter(|(_, to, _)| *to == index)
+            .map(|&(from, _, lag)| {
+                let from_worker = self.owner[from];
+                StepWait {
+                    from_worker,
+                    from_length: self.worker_lengths[from_worker],
+                    from_progress: self.progress[from],
+                    lag: u64::from(lag),
+                }
+            })
+            .collect();
+        let dependent_workers: BTreeSet<usize> = self
+            .dependencies
+            .iter()
+            .filter(|(from, _, _)| *from == index)
+            .map(|&(_, to, _)| self.owner[to])
+            .collect();
+        Ok(ScheduledStep {
+            stage,
+            copperlist_offset: u64::from(occurrence.copperlist),
+            waits,
+            progress: self.progress[index],
+            dependent_workers: dependent_workers.into_iter().collect(),
+            terminal: self.finish_counts[index] != 0,
+        })
     }
 
     /// Compile a structurally validated plan into executable coordination.
