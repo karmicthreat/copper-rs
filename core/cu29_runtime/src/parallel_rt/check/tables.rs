@@ -14,6 +14,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::string::ToString;
+use alloc::vec;
 use alloc::vec::Vec;
 use cu29_traits::CuError;
 use cu29_traits::CuResult;
@@ -45,6 +46,10 @@ pub(super) struct ScheduleTables<'a> {
     pub(super) precedences: Vec<Vec<Vec<StepPrecedence>>>,
     /// Per CopperList of a cycle: the last step of each worker that takes part in it.
     pub(super) last_steps: Vec<Vec<(usize, u64)>>,
+
+    /// Per stage: whether an injected failure can hit it. A test that is about one failure
+    /// rules out the others.
+    pub(super) fallible: Vec<bool>,
 }
 
 impl<'a> ScheduleTables<'a> {
@@ -124,6 +129,7 @@ impl<'a> ScheduleTables<'a> {
             rate_limited: None,
             precedences: declared.precedences,
             last_steps: declared.last_steps,
+            fallible: vec![true; schedule.stages],
         })
     }
 }
@@ -209,6 +215,7 @@ impl ScheduleTables<'static> {
                 .iter()
                 .map(|entries| entries.to_vec())
                 .collect(),
+            fallible: vec![true; schedule.stages.len()],
         }
     }
 }

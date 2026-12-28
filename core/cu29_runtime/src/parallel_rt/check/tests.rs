@@ -95,6 +95,45 @@ fn ring() -> DistributedSchedule {
     )
 }
 
+/// A cycle of three CopperLists, as in `parallel_shuttle_cycle.ron`. The worker "ends" runs
+/// the three sources before the first sink.
+fn three_copperlist_cycle() -> DistributedSchedule {
+    schedule(
+        r#"(
+            runtime: (planner: (kind: ExplicitSchedule, config: {"plan": (missions: {
+                "default": (
+                    copperlists_per_cycle: 3,
+                    max_in_flight: 3,
+                    steps: [
+                        (key: "mission:default|task:source|phase:whole", copperlist: 0),
+                        (key: "mission:default|task:filter|phase:whole", copperlist: 0),
+                        (key: "mission:default|task:sink|phase:whole", copperlist: 0),
+                        (key: "mission:default|task:source|phase:whole", copperlist: 1),
+                        (key: "mission:default|task:filter|phase:whole", copperlist: 1),
+                        (key: "mission:default|task:sink|phase:whole", copperlist: 1),
+                        (key: "mission:default|task:source|phase:whole", copperlist: 2),
+                        (key: "mission:default|task:filter|phase:whole", copperlist: 2),
+                        (key: "mission:default|task:sink|phase:whole", copperlist: 2),
+                    ],
+                    workers: [
+                        (id: "ends", placement: (kind: "thread"), steps: [0, 3, 6, 2, 5, 8]),
+                        (id: "middle", placement: (kind: "thread"), steps: [1, 4, 7]),
+                    ],
+                    dependencies: [
+                        (from: 0, to: 1, cycle_lag: 0), (from: 1, to: 2, cycle_lag: 0),
+                        (from: 3, to: 4, cycle_lag: 0), (from: 4, to: 5, cycle_lag: 0),
+                        (from: 6, to: 7, cycle_lag: 0), (from: 7, to: 8, cycle_lag: 0),
+                    ],
+                ),
+            })})),
+            tasks: [(id: "source", type: "Source"), (id: "filter", type: "Filter"),
+                (id: "sink", type: "Sink")],
+            cnx: [(src: "source", dst: "filter", msg: "u32"),
+                (src: "filter", dst: "sink", msg: "u32")],
+        )"#,
+    )
+}
+
 /// One worker forks to a second one and joins its result.
 fn fork_join() -> DistributedSchedule {
     schedule(
@@ -204,13 +243,17 @@ fn assert_dispatcher_waits_forever(
     options: &CheckOptions,
 ) -> Violation {
     let violation = violation(check_schedule(schedule, options).expect("check"));
+    assert_waits_for_copperlist_0(&violation);
+    violation
+}
+
+fn assert_waits_for_copperlist_0(violation: &Violation) {
     assert_eq!(violation.kind, ViolationKind::Deadlock);
     assert!(!violation.trace.is_empty());
     assert_eq!(
         violation.threads[0].1,
         "parked without timeout, waiting for CopperList 0"
     );
-    violation
 }
 
 fn worker_places(violation: &Violation) -> Vec<&str> {
@@ -240,6 +283,11 @@ fn test_healthy_explicit_schedule_is_verified() {
 #[test]
 fn test_healthy_ring_with_cycle_lag_is_verified() {
     assert_verified(&ring(), &with_failures(0, NO_FAULTS));
+}
+
+#[test]
+fn test_healthy_three_copperlist_cycle_is_verified() {
+    assert_verified(&three_copperlist_cycle(), &with_failures(0, NO_FAULTS));
 }
 
 #[test]
@@ -376,6 +424,27 @@ fn test_finds_hang_when_the_failed_worker_owns_an_older_copperlist() {
     let places = worker_places(&violation);
     assert!(places[0].starts_with("parked in wait_progress(worker 1"));
     assert_eq!(places[1], "exited after error on CopperList 1");
+}
+
+/// The filter fails on CopperList 1 before CopperList 2 is launched. The healthy worker exits
+/// at its source step on CopperList 2 with the sink step of CopperList 0 left. Only the filter
+/// can fail here: a failed source is the hang above.
+#[test]
+fn test_finds_hang_when_a_healthy_worker_owns_an_older_copperlist() {
+    let schedule = three_copperlist_cycle();
+    let steps = schedule.worker_steps().unwrap();
+    let mut tables = ScheduleTables::from_distributed(&schedule, &steps).unwrap();
+    let filter = tables.stages[1][0];
+    for (stage, fallible) in tables.fallible.iter_mut().enumerate() {
+        *fallible = stage == filter;
+    }
+    let options = with_failures(1, STAGE_FAULTS);
+    let violation = violation(explore::<Shipped>(&tables, &options).expect("check"));
+    assert_waits_for_copperlist_0(&violation);
+    assert_eq!(
+        worker_places(&violation),
+        ["exited", "exited after error on CopperList 1"]
+    );
 }
 
 /// After a failure on CopperList 1, a wrong checkpoint at CopperList 0 stops the commit

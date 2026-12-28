@@ -992,7 +992,8 @@ impl WorkerModel<'_> {
             }
             let mut options = [StageOutcome::Continue; 3];
             let mut count = 1;
-            if setup.options.faults.stage && shared.failures_left > 0 {
+            let fallible = setup.tables.fallible[setup.tables.stages[self.worker][self.step]];
+            if setup.options.faults.stage && fallible && shared.failures_left > 0 {
                 options[count] = StageOutcome::Error;
                 count += 1;
             }

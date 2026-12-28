@@ -58,6 +58,32 @@ impl CuSrcTask for Source {
 }
 
 #[derive(Reflect)]
+struct Filter(FailOn);
+impl Freezable for Filter {}
+impl CuTask for Filter {
+    type Resources<'r> = ();
+    type Input<'m> = input_msg!(u32);
+    type Output<'m> = output_msg!(u32);
+
+    fn new(config: Option<&ComponentConfig>, _: ()) -> CuResult<Self> {
+        FailOn::from_config(config).map(Self)
+    }
+
+    fn process(
+        &mut self,
+        ctx: &CuContext,
+        input: &Self::Input<'_>,
+        output: &mut Self::Output<'_>,
+    ) -> CuResult<()> {
+        self.0.check(ctx)?;
+        if let Some(value) = input.payload() {
+            output.set_payload(*value);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Reflect)]
 struct Sink(FailOn);
 impl Freezable for Sink {}
 impl CuSinkTask for Sink {
@@ -137,6 +163,21 @@ mod explicit {
     }
 }
 
+mod cycle {
+    use super::*;
+
+    #[copper_runtime(config = "tests/parallel_shuttle_cycle.ron")]
+    struct App {}
+
+    /// The filter fails on CopperList 1. If that stops admission before CopperList 2, the
+    /// other worker still owes the sink on CopperList 0.
+    pub(super) fn run_until_failure() {
+        let mut app = App::builder().build().unwrap().start().unwrap();
+        app.run_until(|| false)
+            .expect_err("a task failure ends the run");
+    }
+}
+
 mod healthy {
     use super::*;
 
@@ -175,6 +216,18 @@ fn known_hang_two_failed_workers_pct() {
 #[should_panic(expected = "deadlock! blocked tasks: [main-thread (task main-thread(0))]")]
 fn known_hang_failed_worker_owns_older_copperlist() {
     shuttle::check_random(explicit::run_until_failure, HANG_ITERATIONS);
+}
+
+#[test]
+#[should_panic(expected = "deadlock! blocked tasks: [main-thread (task main-thread(0))]")]
+fn known_hang_healthy_worker_owns_older_copperlist_random() {
+    shuttle::check_random(cycle::run_until_failure, HANG_ITERATIONS);
+}
+
+#[test]
+#[should_panic(expected = "deadlock! blocked tasks: [main-thread (task main-thread(0))]")]
+fn known_hang_healthy_worker_owns_older_copperlist_pct() {
+    shuttle::check_pct(cycle::run_until_failure, HANG_ITERATIONS, PCT_DEPTH);
 }
 
 // One test: both schedulers share the counter of the sink.
