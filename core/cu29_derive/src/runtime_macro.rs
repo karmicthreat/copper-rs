@@ -3157,6 +3157,15 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                 &parallel_process_step_idents,
                 &mission_mod,
                 keyframe_logging_enabled,
+                &ParallelStorage {
+                    slots: copperlist_count,
+                    reservation_horizon: culist_schedule.reservation_horizon,
+                    async_output,
+                    rate_limited: copper_config
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.rate_target_hz.is_some()),
+                },
             ) {
                 Ok(tokens) => Some(tokens),
                 Err(error) => {
@@ -3176,7 +3185,6 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
             }
         });
         let parallel_dispatch_env_tokens = lane_executor_tokens.as_ref().map(|lane| {
-            let lane_completion_ready = &lane.completion_ready;
             let lane_max_in_flight = &lane.max_in_flight;
             quote! {
                 /// What the dispatcher of this mission reads and acts on.
@@ -3229,7 +3237,11 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                     #[inline]
                     fn completion_ready(&mut self, next_commit_clid: u64) -> bool {
                         let lanes = self.lanes;
-                        #lane_completion_ready
+                        cu29::parallel_rt::copperlist_completed(
+                            PARALLEL_SCHEDULE.completion,
+                            next_commit_clid - lanes.first_clid(),
+                            |worker, progress| lanes.worker_reached(worker, progress),
+                        )
                     }
 
                     #[inline]
@@ -3395,11 +3407,31 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                 }
             }
         });
+        let parallel_schedule_def = lane_executor_tokens.as_ref().map(|lane| {
+            let schedule = &lane.schedule;
+            quote! {
+                #[doc(hidden)]
+                pub const PARALLEL_SCHEDULE: cu29::parallel_rt::ParallelSchedule = #schedule;
+            }
+        });
+        let parallel_app_impl = (std && parallel_rt_enabled).then(|| {
+            let schedule = if parallel_schedule_def.is_some() {
+                quote! { Some(&PARALLEL_SCHEDULE) }
+            } else {
+                quote! { None }
+            };
+            quote! {
+                impl cu29::parallel_rt::ParallelApp for #application_name {
+                    const PARALLEL_SCHEDULE: Option<&'static cu29::parallel_rt::ParallelSchedule> =
+                        #schedule;
+                }
+            }
+        });
         let make_run_body = |managed: bool| if let Some(lane) = &lane_executor_tokens {
             let LaneExecutorTokens {
                 worker_spawns: lane_worker_spawns,
                 dispatcher_scheduling: lane_dispatcher_scheduling,
-                completion_ready: _,
+                schedule: _,
                 copperlists_per_cycle: lane_copperlists_per_cycle,
                 max_in_flight: lane_max_in_flight,
                 workers: lane_workers,
@@ -3463,7 +3495,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                     let lanes = std::sync::Arc::new(cu29::parallel_rt::LaneExecutor::new(
                         start_clid,
                         max_in_flight,
-                        #lane_copperlists_per_cycle as u32,
+                        copperlists_per_cycle,
                         #lane_workers,
                     ));
                     let mut in_flight_slots: Vec<Option<cu29::arena::CuSlotLease<CuStampedDataSet>>> =
@@ -3503,7 +3535,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                             fatal_error: None,
                         };
                         let mut dispatch = cu29::parallel_rt::DispatchCore::new(
-                            start_clid, max_in_flight, copperlists_per_cycle,
+                            start_clid, max_in_flight, u64::from(copperlists_per_cycle),
                         );
                         loop {
                             match cu29::parallel_rt::DispatchCore::pass(&mut dispatch, &mut env)? {
@@ -5873,6 +5905,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
 
                 #culist_support
                 #parallel_rt_support_tokens
+                #parallel_schedule_def
                 #parallel_dispatch_env_tokens
 
                 #tasks_instanciator
@@ -5898,6 +5931,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                 #app_builder_inherent_impl
                 #app_metadata_impl
                 #app_output_impl
+                #parallel_app_impl
                 #app_reflect_impl
                 #app_runtime_copperlist_impl
                 #application_impl

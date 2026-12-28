@@ -32,7 +32,7 @@ use cu29_runtime::curuntime::{
 };
 use cu29_runtime::planner::{
     CuPlanBackground, CuPlanBackgroundResult, CuPlanPlacement, CuPlanThread, LanePlan,
-    PlanEntityKind, StepWait, assemble_runtime_plan_for_mission,
+    PlanEntityKind, ScheduledStep, StepPrecedence, StepWait, assemble_runtime_plan_for_mission,
 };
 use cu29_traits::{CuError, CuResult};
 use proc_macro2::{Ident, Span};
@@ -6642,10 +6642,89 @@ fn build_parallel_lifecycle_placements(
 struct LaneExecutorTokens {
     worker_spawns: Vec<proc_macro2::TokenStream>,
     dispatcher_scheduling: proc_macro2::TokenStream,
-    completion_ready: proc_macro2::TokenStream,
-    copperlists_per_cycle: proc_macro2::Literal,
-    max_in_flight: proc_macro2::Literal,
-    workers: proc_macro2::Literal,
+    /// The `ParallelSchedule` that the workers, the dispatcher and the check read.
+    schedule: proc_macro2::TokenStream,
+    copperlists_per_cycle: proc_macro2::TokenStream,
+    max_in_flight: proc_macro2::TokenStream,
+    workers: proc_macro2::TokenStream,
+}
+
+/// How the runtime of a mission stores and paces its CopperLists.
+struct ParallelStorage {
+    slots: usize,
+    reservation_horizon: usize,
+    async_output: bool,
+    rate_limited: bool,
+}
+
+/// One `ParallelStep` of the mission's schedule.
+fn parallel_step_tokens(
+    step: &ScheduledStep,
+    worker: usize,
+    worker_length: u64,
+    copperlists_per_cycle: u64,
+    precedences: &[StepPrecedence],
+) -> proc_macro2::TokenStream {
+    let stage = step.stage;
+    let copperlist_offset = step.copperlist_offset;
+    let waits = step.waits.iter().map(|wait| {
+        let StepWait {
+            from_worker,
+            from_length,
+            from_progress,
+            lag,
+        } = *wait;
+        quote! {
+            cu29::parallel_rt::StepWait {
+                from_worker: #from_worker,
+                from_length: #from_length,
+                from_progress: #from_progress,
+                lag: #lag,
+            }
+        }
+    });
+    let publish = if step.publishes() {
+        let progress = step.progress;
+        let dependent_workers = &step.dependent_workers;
+        let terminal = step.terminal;
+        quote! {
+            Some(cu29::parallel_rt::StepPublish {
+                worker: #worker,
+                worker_length: #worker_length,
+                progress: #progress,
+                dependent_workers: &[#(#dependent_workers),*],
+                terminal: #terminal,
+            })
+        }
+    } else {
+        quote! { None }
+    };
+    let precedences = precedences.iter().map(|precedence| {
+        let StepPrecedence {
+            worker,
+            position,
+            lag,
+        } = *precedence;
+        quote! {
+            cu29::parallel_rt::StepPrecedence {
+                worker: #worker,
+                position: #position,
+                lag: #lag,
+            }
+        }
+    });
+    quote! {
+        cu29::parallel_rt::ParallelStep {
+            stage: #stage,
+            coordination: cu29::parallel_rt::WorkerStep {
+                copperlists_per_cycle: #copperlists_per_cycle,
+                copperlist_offset: #copperlist_offset,
+                waits: &[#(#waits),*],
+                publish: #publish,
+            },
+            precedences: &[#(#precedences),*],
+        }
+    }
 }
 
 fn scheduling_policy_tokens(policy: SchedulingPolicy) -> proc_macro2::TokenStream {
@@ -6688,6 +6767,7 @@ fn build_lane_executor_tokens(
     stage_idents: &[Ident],
     mission_mod: &Ident,
     keyframe_logging_enabled: bool,
+    storage: &ParallelStorage,
 ) -> CuResult<LaneExecutorTokens> {
     let compiled = cu29_runtime::planner::DistributedSchedule::compile(lane_plan, culist_plan)?;
     if compiled.stages != stage_idents.len() {
@@ -6699,6 +6779,8 @@ fn build_lane_executor_tokens(
     let mut worker_spawns = Vec::with_capacity(lane_plan.workers.len());
     let copperlists_per_cycle = u64::from(lane_plan.copperlists_per_cycle);
     let worker_steps = compiled.worker_steps()?;
+    let declared = compiled.declared_order()?;
+    let mut workers = Vec::with_capacity(lane_plan.workers.len());
     for (worker_index, (worker, steps)) in lane_plan.workers.iter().zip(&worker_steps).enumerate() {
         let CuPlanPlacement::Thread { cpu, policy } = &worker.placement else {
             return Err(CuError::from(format!(
@@ -6711,41 +6793,28 @@ fn build_lane_executor_tokens(
         let worker_length = compiled.worker_lengths[worker_index];
         let mut blocks = Vec::new();
 
-        for step in steps {
+        let step_tokens =
+            steps
+                .iter()
+                .zip(&declared.precedences[worker_index])
+                .map(|(step, precedences)| {
+                    parallel_step_tokens(
+                        step,
+                        worker_index,
+                        worker_length,
+                        copperlists_per_cycle,
+                        precedences,
+                    )
+                });
+        workers.push(quote! {
+            cu29::parallel_rt::ParallelWorker {
+                id: #worker_id,
+                steps: &[#(#step_tokens),*],
+            }
+        });
+
+        for (step_index, step) in steps.iter().enumerate() {
             let stage_ident = &stage_idents[step.stage];
-            let copperlist_offset = step.copperlist_offset;
-            let waits = step.waits.iter().map(|wait| {
-                let StepWait {
-                    from_worker,
-                    from_length,
-                    from_progress,
-                    lag,
-                } = *wait;
-                quote! {
-                    cu29::parallel_rt::StepWait {
-                        from_worker: #from_worker,
-                        from_length: #from_length,
-                        from_progress: #from_progress,
-                        lag: #lag,
-                    }
-                }
-            });
-            let publish = if step.publishes() {
-                let progress = step.progress;
-                let dependent_workers = &step.dependent_workers;
-                let terminal = step.terminal;
-                quote! {
-                    Some(cu29::parallel_rt::StepPublish {
-                        worker: #worker_index,
-                        worker_length: #worker_length,
-                        progress: #progress,
-                        dependent_workers: &[#(#dependent_workers),*],
-                        terminal: #terminal,
-                    })
-                }
-            } else {
-                quote! { None }
-            };
             let keyframe_fields = keyframe_logging_enabled.then(|| {
                 quote! {
                     let (keyframe_ptr, keyframe_len) = lanes.keyframe_capture(clid);
@@ -6758,12 +6827,8 @@ fn build_lane_executor_tokens(
             blocks.push(quote! {
                 {
                     const STEP: cu29::parallel_rt::WorkerStep<'static> =
-                        cu29::parallel_rt::WorkerStep {
-                            copperlists_per_cycle: #copperlists_per_cycle,
-                            copperlist_offset: #copperlist_offset,
-                            waits: &[#(#waits),*],
-                            publish: #publish,
-                        };
+                        #mission_mod::PARALLEL_SCHEDULE.workers[#worker_index].steps[#step_index]
+                            .coordination;
                     let run_stage = |clid: u64, culist_ptr: *mut u8| {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let execution_probe = unsafe { execution_probe_ptr.as_ref() };
@@ -6837,31 +6902,45 @@ fn build_lane_executor_tokens(
         });
     }
 
-    let completion_arms = compiled
-        .completion
-        .iter()
-        .enumerate()
-        .map(|(offset, entries)| {
-            let checks = entries.iter().map(|(worker, progress)| {
-                let worker_length = compiled.worker_lengths[*worker];
-                quote! {
-                    && lanes.worker_reached(#worker, cycle * #worker_length + #progress)
+    let completion = compiled.completion.iter().map(|entries| {
+        let entries = entries.iter().map(|(worker, progress)| {
+            let worker_length = compiled.worker_lengths[*worker];
+            quote! {
+                cu29::parallel_rt::WorkerCompletion {
+                    worker: #worker,
+                    worker_length: #worker_length,
+                    progress: #progress,
                 }
-            });
-            quote! { #offset => true #(#checks)*, }
-        });
-    let copperlist_offset = if copperlists_per_cycle == 1 {
-        quote! { 0usize }
-    } else {
-        quote! { ((next_commit_clid - lanes.first_clid()) % #copperlists_per_cycle) as usize }
-    };
-    let completion_ready = quote! {
-        {
-            let cycle = lanes.cycle_of(next_commit_clid);
-            match #copperlist_offset {
-                #(#completion_arms)*
-                _ => unreachable!("CopperList offset outside exact schedule cycle"),
             }
+        });
+        quote! { &[#(#entries),*] }
+    });
+    let last_steps = declared.last_steps.iter().map(|entries| {
+        let entries = entries
+            .iter()
+            .map(|(worker, position)| quote! { (#worker, #position) });
+        quote! { &[#(#entries),*] }
+    });
+    let ParallelStorage {
+        slots,
+        reservation_horizon,
+        async_output,
+        rate_limited,
+    } = storage;
+    let lane_copperlists_per_cycle = lane_plan.copperlists_per_cycle;
+    let max_in_flight = lane_plan.max_in_flight as usize;
+    let schedule = quote! {
+        cu29::parallel_rt::ParallelSchedule {
+            stages: PARALLEL_RT_STAGES,
+            workers: &[#(#workers),*],
+            completion: &[#(#completion),*],
+            copperlists_per_cycle: #lane_copperlists_per_cycle,
+            max_in_flight: #max_in_flight,
+            storage_slots: #slots,
+            reservation_horizon: #reservation_horizon,
+            async_output: #async_output,
+            rate_limited: #rate_limited,
+            last_steps: &[#(#last_steps),*],
         }
     };
     let dispatcher_scheduling = match &lane_plan.dispatcher {
@@ -6880,10 +6959,12 @@ fn build_lane_executor_tokens(
     Ok(LaneExecutorTokens {
         worker_spawns,
         dispatcher_scheduling,
-        completion_ready,
-        copperlists_per_cycle: proc_macro2::Literal::u64_unsuffixed(copperlists_per_cycle),
-        max_in_flight: proc_macro2::Literal::usize_unsuffixed(lane_plan.max_in_flight as usize),
-        workers: proc_macro2::Literal::usize_unsuffixed(lane_plan.workers.len()),
+        schedule,
+        copperlists_per_cycle: quote! {
+            const { #mission_mod::PARALLEL_SCHEDULE.copperlists_per_cycle }
+        },
+        max_in_flight: quote! { const { #mission_mod::PARALLEL_SCHEDULE.max_in_flight } },
+        workers: quote! { const { #mission_mod::PARALLEL_SCHEDULE.workers.len() } },
     })
 }
 

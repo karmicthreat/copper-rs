@@ -541,6 +541,22 @@ pub use crate::planner::StepWait;
 #[doc(hidden)]
 pub use worker::{StepPublish, WorkerLanes, WorkerPass, WorkerStep, run_worker_step};
 
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+mod schedule;
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub use crate::planner::StepPrecedence;
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub use schedule::{
+    ParallelApp, ParallelSchedule, ParallelStep, ParallelWorker, WorkerCompletion,
+    copperlist_completed,
+};
+
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub mod check;
+
 /// Thread API of the generated dispatcher and workers.
 #[cfg(all(feature = "std", feature = "parallel-rt"))]
 #[doc(hidden)]

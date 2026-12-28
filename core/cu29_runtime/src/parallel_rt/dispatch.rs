@@ -141,6 +141,19 @@ impl DispatchCore {
         self.stop_request
     }
 
+    /// The oldest CopperList that is not committed. It is in flight unless
+    /// [`Self::in_flight`] is zero.
+    #[inline]
+    pub const fn next_commit_clid(&self) -> u64 {
+        self.next_commit_clid
+    }
+
+    /// How many launched CopperLists are not committed.
+    #[inline]
+    pub const fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
     /// Runs one pass of the dispatcher.
     #[inline]
     pub fn pass<E: DispatchEnv>(&mut self, env: &mut E) -> CuResult<DispatchPass> {
@@ -225,6 +238,98 @@ impl DispatchCore {
         env.wait_for_progress(observed, wait);
         // Checked after the wait: a CopperList that completes before the deadline ends
         // the wait early, and committing it can still overrun.
+        self.waited_for_deadline = matches!(wait, WaitFor::Deadline(_))
+            && self.in_flight < self.max_in_flight
+            && env.deadline_ready();
+        Ok(DispatchPass::Continue)
+    }
+}
+
+#[cfg(test)]
+impl DispatchCore {
+    /// [`Self::pass`] with a fault that it once had: the wait reads the deadline again. If
+    /// the deadline passes after the first read, nothing is launched and nothing ends the
+    /// wait. The schedule checker has to find this.
+    pub(super) fn pass_with_two_deadline_reads<E: DispatchEnv>(
+        &mut self,
+        env: &mut E,
+    ) -> CuResult<DispatchPass> {
+        let observed = env.progress_generation();
+        while env.try_reclaim_storage()? {}
+        if let Some(clid) = env.take_failure() {
+            self.fatal = true;
+            self.failed_clid = Some(clid);
+            self.stop_launching = true;
+        }
+
+        while self.in_flight > 0
+            && self
+                .failed_clid
+                .is_none_or(|clid| self.next_commit_clid < clid)
+            && env.completion_ready(self.next_commit_clid)
+        {
+            if !env.commit_in_sync(self.next_commit_clid) {
+                self.fatal = true;
+                self.stop_launching = true;
+                break;
+            }
+            env.commit(self.next_commit_clid)?;
+            env.release_commit(self.next_commit_clid + 1);
+            self.next_commit_clid += 1;
+            self.in_flight -= 1;
+        }
+
+        if self.fatal
+            && self
+                .failed_clid
+                .is_none_or(|clid| self.next_commit_clid >= clid)
+        {
+            return Ok(DispatchPass::Exit);
+        }
+
+        if !self.stop_launching
+            && (self.next_launch_clid - self.start_clid).is_multiple_of(self.copperlists_per_cycle)
+        {
+            let request = env.stop_requested();
+            if request != StopRequest::None {
+                self.stop_request = request;
+                self.stop_launching = true;
+                env.stop_admitting();
+            }
+        }
+
+        let mut waiting_for_storage = false;
+        if !self.stop_launching
+            && self.in_flight < self.max_in_flight
+            && env.deadline_remaining().is_none()
+        {
+            let clid = self.next_launch_clid;
+            if env.try_launch(clid)? {
+                self.next_launch_clid += 1;
+                self.in_flight += 1;
+                env.record_tick(clid, !self.waited_for_deadline);
+                self.waited_for_deadline = false;
+                return Ok(DispatchPass::Continue);
+            }
+            waiting_for_storage = true;
+            self.waited_for_deadline = false;
+        }
+
+        if self.in_flight == 0 && (self.stop_launching || self.fatal) {
+            return Ok(DispatchPass::Exit);
+        }
+        if waiting_for_storage && env.has_pending_storage() {
+            env.wait_reclaim_storage()?;
+            return Ok(DispatchPass::Continue);
+        }
+        if self.in_flight >= self.max_in_flight || waiting_for_storage {
+            env.discard_output_slot_wait();
+        }
+        let wait = match env.deadline_remaining() {
+            Some(remaining) if !self.stop_launching => WaitFor::Deadline(remaining),
+            _ => WaitFor::Progress,
+        };
+        env.wait_for_progress(observed, wait);
         self.waited_for_deadline = matches!(wait, WaitFor::Deadline(_))
             && self.in_flight < self.max_in_flight
             && env.deadline_ready();
