@@ -142,5 +142,8 @@ tempfile = { workspace = true }
 cu29-logstream = { workspace = true, features = ["test-utils"] }
 heapless = { workspace = true }
 
+[target.'cfg(cu_shuttle)'.dev-dependencies]
+shuttle = { workspace = true }
+
 [build-dependencies]
 cu29-build = { workspace = true }

@@ -4,6 +4,7 @@ fn main() {
 
     println!("cargo::rustc-check-cfg=cfg(cu_optimize_setup)");
     println!("cargo::rustc-check-cfg=cfg(cu_optimize_scheduler)");
+    println!("cargo::rustc-check-cfg=cfg(cu_shuttle)");
     if rustversion::cfg!(since(1.101)) {
         let level = std::env::var("OPT_LEVEL").expect("Cargo must provide OPT_LEVEL");
         if level != "0" {

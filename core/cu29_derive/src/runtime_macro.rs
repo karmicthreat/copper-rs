@@ -3199,7 +3199,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                 #shutdown_setup
                 #owner_state
                 let mut exit = cu29::app::CuRunExit::Requested;
-                let result = std::thread::scope(|scope| -> CuResult<()> {
+                let result = cu29::__private::thread::scope(|scope| -> CuResult<()> {
                     #mission_mod::assert_parallel_rt_send_bounds();
                     let _log_scope = self.logger_runtime.enter();
                     #lane_dispatcher_scheduling
