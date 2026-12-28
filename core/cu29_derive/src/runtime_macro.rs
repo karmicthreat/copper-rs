@@ -3207,7 +3207,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                     output_slot_waits: Vec<cu29::clock::CuDuration>,
                     #parallel_dispatch_keyframe_field
                     should_stop: &'a mut F,
-                    fatal_error: Option<CuError>,
+                    checkpoint_error: Option<CuError>,
                 }
 
                 impl<F: FnMut() -> bool> cu29::parallel_rt::DispatchEnv
@@ -3228,13 +3228,6 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                     }
 
                     #[inline]
-                    fn take_failure(&mut self) -> Option<u64> {
-                        let (clid, error) = self.lanes.take_failure()?;
-                        self.fatal_error = Some(error);
-                        Some(clid)
-                    }
-
-                    #[inline]
                     fn completion_ready(&mut self, next_commit_clid: u64) -> bool {
                         let lanes = self.lanes;
                         cu29::parallel_rt::copperlist_completed(
@@ -3245,9 +3238,15 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                     }
 
                     #[inline]
+                    fn failure_point(&mut self) -> Option<u64> {
+                        let clid = self.lanes.failure_point();
+                        (clid != u64::MAX).then_some(clid)
+                    }
+
+                    #[inline]
                     fn commit_in_sync(&mut self, clid: u64) -> bool {
                         if self.parallel_rt.current_commit_clid() != clid {
-                            self.fatal_error = Some(CuError::from(
+                            self.checkpoint_error = Some(CuError::from(
                                 "Parallel commit checkpoint out of sync",
                             ));
                             return false;
@@ -3532,7 +3531,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                             output_slot_waits: vec![cu29::clock::CuDuration::MIN; max_in_flight],
                             #parallel_dispatch_keyframe_value
                             should_stop: &mut should_stop,
-                            fatal_error: None,
+                            checkpoint_error: None,
                         };
                         let mut dispatch = cu29::parallel_rt::DispatchCore::new(
                             start_clid, max_in_flight, u64::from(copperlists_per_cycle),
@@ -3547,7 +3546,7 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                             exit = cu29::app::CuRunExit::Shutdown;
                         }
 
-                        env.fatal_error.map_or(Ok(()), Err)
+                        env.checkpoint_error.map_or(Ok(()), Err)
                     })).unwrap_or_else(|panic| Err(CuError::from(
                         cu29::monitoring::panic_payload_to_string(panic.as_ref())
                     )));
@@ -3556,6 +3555,11 @@ pub fn copper_runtime(args: TokenStream, input: TokenStream) -> TokenStream {
                     for handle in lane_handles.drain(..) {
                         let _ = handle.join();
                     }
+                    // Read after the join: a worker can fail to start after the loop ended.
+                    // An error of the dispatcher itself comes first.
+                    let execution_result = execution_result.and_then(|()| {
+                        lanes.take_failure().map_or(Ok(()), |(_, error)| Err(error))
+                    });
                     for slot in in_flight_slots.into_iter().flatten() {
                         reservations.recycle(slot);
                     }

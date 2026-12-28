@@ -48,12 +48,12 @@ pub trait DispatchEnv {
     /// Takes back one storage slot that output finished with, if there is one.
     fn try_reclaim_storage(&mut self) -> CuResult<bool>;
 
-    /// Takes the published worker failure and returns its CopperList id. The
-    /// environment keeps the error.
-    fn take_failure(&mut self) -> Option<u64>;
-
-    /// Whether the workers finished every step of `clid`.
+    /// Whether the workers dealt with every step of `clid`. They skip stages of a failed
+    /// CopperList and of later ones, so read [`Self::failure_point`] before a commit.
     fn completion_ready(&mut self, clid: u64) -> bool;
+
+    /// The lowest CopperList on which a worker failed, if one did.
+    fn failure_point(&mut self) -> Option<u64>;
 
     /// Whether the commit checkpoint is at `clid`. The environment keeps the error
     /// when it is not.
@@ -111,9 +111,8 @@ pub struct DispatchCore {
     waited_for_deadline: bool,
     stop_launching: bool,
     stop_request: StopRequest,
-    /// The run ends with an error.
-    fatal: bool,
-    /// CopperList of the worker failure. Older ones still commit.
+    /// The run ends with an error and commits only the CopperLists before this one: the
+    /// lowest failed one, or the one at which the commit checkpoint was wrong.
     failed_clid: Option<u64>,
 }
 
@@ -130,7 +129,6 @@ impl DispatchCore {
             waited_for_deadline: false,
             stop_launching: false,
             stop_request: StopRequest::None,
-            fatal: false,
             failed_clid: None,
         }
     }
@@ -166,20 +164,26 @@ impl DispatchCore {
     pub fn pass<E: DispatchEnv>(&mut self, env: &mut E) -> CuResult<DispatchPass> {
         let observed = env.progress_generation();
         while env.try_reclaim_storage()? {}
-        if let Some(clid) = env.take_failure() {
-            self.fatal = true;
+
+        let mut completed_clid = self.next_commit_clid;
+        while completed_clid < self.next_commit_clid + self.in_flight as u64
+            && env.completion_ready(completed_clid)
+        {
+            completed_clid += 1;
+        }
+        // Read after the completion checks. A failed step reports its failure before it
+        // publishes its progress, so this read sees every failure of the CopperLists that
+        // look complete. A read before the checks could miss one.
+        if let Some(clid) = env.failure_point() {
             self.failed_clid = Some(clid);
             self.stop_launching = true;
         }
-
-        while self.in_flight > 0
-            && self
-                .failed_clid
-                .is_none_or(|clid| self.next_commit_clid < clid)
-            && env.completion_ready(self.next_commit_clid)
-        {
+        let commit_end = self
+            .failed_clid
+            .map_or(completed_clid, |clid| clid.min(completed_clid));
+        while self.next_commit_clid < commit_end {
             if !env.commit_in_sync(self.next_commit_clid) {
-                self.fatal = true;
+                self.failed_clid = Some(self.next_commit_clid);
                 self.stop_launching = true;
                 break;
             }
@@ -189,10 +193,9 @@ impl DispatchCore {
             self.in_flight -= 1;
         }
 
-        if self.fatal
-            && self
-                .failed_clid
-                .is_none_or(|clid| self.next_commit_clid >= clid)
+        if self
+            .failed_clid
+            .is_some_and(|clid| self.next_commit_clid >= clid)
         {
             return Ok(DispatchPass::Exit);
         }
@@ -226,7 +229,7 @@ impl DispatchCore {
             self.waited_for_deadline = false;
         }
 
-        if self.in_flight == 0 && (self.stop_launching || self.fatal) {
+        if self.in_flight == 0 && self.stop_launching {
             return Ok(DispatchPass::Exit);
         }
         if waiting_for_storage && env.has_pending_storage() {
@@ -253,106 +256,6 @@ impl DispatchCore {
 }
 
 #[cfg(test)]
-impl DispatchCore {
-    /// Makes the next pass launch in spite of a failure. The schedule checker has to find
-    /// this.
-    pub(super) fn resume_launching_after_failure(&mut self) {
-        if self.fatal {
-            self.stop_launching = false;
-        }
-    }
-
-    /// [`Self::pass`] with a fault that it once had: the wait reads the deadline again. If
-    /// the deadline passes after the first read, nothing is launched and nothing ends the
-    /// wait. The schedule checker has to find this.
-    pub(super) fn pass_with_two_deadline_reads<E: DispatchEnv>(
-        &mut self,
-        env: &mut E,
-    ) -> CuResult<DispatchPass> {
-        let observed = env.progress_generation();
-        while env.try_reclaim_storage()? {}
-        if let Some(clid) = env.take_failure() {
-            self.fatal = true;
-            self.failed_clid = Some(clid);
-            self.stop_launching = true;
-        }
-
-        while self.in_flight > 0
-            && self
-                .failed_clid
-                .is_none_or(|clid| self.next_commit_clid < clid)
-            && env.completion_ready(self.next_commit_clid)
-        {
-            if !env.commit_in_sync(self.next_commit_clid) {
-                self.fatal = true;
-                self.stop_launching = true;
-                break;
-            }
-            env.commit(self.next_commit_clid)?;
-            env.release_commit(self.next_commit_clid + 1);
-            self.next_commit_clid += 1;
-            self.in_flight -= 1;
-        }
-
-        if self.fatal
-            && self
-                .failed_clid
-                .is_none_or(|clid| self.next_commit_clid >= clid)
-        {
-            return Ok(DispatchPass::Exit);
-        }
-
-        if !self.stop_launching
-            && (self.next_launch_clid - self.start_clid).is_multiple_of(self.copperlists_per_cycle)
-        {
-            let request = env.stop_requested();
-            if request != StopRequest::None {
-                self.stop_request = request;
-                self.stop_launching = true;
-                env.stop_admitting();
-            }
-        }
-
-        let mut waiting_for_storage = false;
-        if !self.stop_launching
-            && self.in_flight < self.max_in_flight
-            && env.deadline_remaining().is_none()
-        {
-            let clid = self.next_launch_clid;
-            if env.try_launch(clid)? {
-                self.next_launch_clid += 1;
-                self.in_flight += 1;
-                env.record_tick(clid, !self.waited_for_deadline);
-                self.waited_for_deadline = false;
-                return Ok(DispatchPass::Continue);
-            }
-            waiting_for_storage = true;
-            self.waited_for_deadline = false;
-        }
-
-        if self.in_flight == 0 && (self.stop_launching || self.fatal) {
-            return Ok(DispatchPass::Exit);
-        }
-        if waiting_for_storage && env.has_pending_storage() {
-            env.wait_reclaim_storage()?;
-            return Ok(DispatchPass::Continue);
-        }
-        if self.in_flight >= self.max_in_flight || waiting_for_storage {
-            env.discard_output_slot_wait();
-        }
-        let wait = match env.deadline_remaining() {
-            Some(remaining) if !self.stop_launching => WaitFor::Deadline(remaining),
-            _ => WaitFor::Progress,
-        };
-        env.wait_for_progress(observed, wait);
-        self.waited_for_deadline = matches!(wait, WaitFor::Deadline(_))
-            && self.in_flight < self.max_in_flight
-            && env.deadline_ready();
-        Ok(DispatchPass::Continue)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec::Vec;
@@ -362,8 +265,8 @@ mod tests {
     enum Call {
         ProgressGeneration,
         TryReclaimStorage,
-        TakeFailure,
         CompletionReady(u64),
+        FailurePoint,
         CommitInSync(u64),
         Commit(u64),
         ReleaseCommit(u64),
@@ -435,14 +338,14 @@ mod tests {
             Ok(reclaimed)
         }
 
-        fn take_failure(&mut self) -> Option<u64> {
-            self.calls.push(Call::TakeFailure);
-            self.failure.take()
-        }
-
         fn completion_ready(&mut self, clid: u64) -> bool {
             self.calls.push(Call::CompletionReady(clid));
             clid < self.completed
+        }
+
+        fn failure_point(&mut self) -> Option<u64> {
+            self.calls.push(Call::FailurePoint);
+            self.failure
         }
 
         fn commit_in_sync(&mut self, clid: u64) -> bool {
@@ -582,14 +485,42 @@ mod tests {
         assert_eq!(calls.last(), Some(&Call::ReleaseCommit(12)));
     }
 
+    /// The steps of a failed CopperList publish their progress too.
     #[test]
-    fn test_checkpoint_mismatch_exits_without_committing() {
-        let (mut core, mut env) = launched(1, 2);
-        env.completed = 11;
-        env.in_sync = false;
+    fn test_complete_copperlist_at_the_failure_point_does_not_commit() {
+        let (mut core, mut env) = launched(3, 3);
+        env.completed = 13;
+        env.failure = Some(11);
         let (outcome, calls) = env.pass(&mut core);
         assert_eq!(outcome, DispatchPass::Exit);
-        assert_eq!(calls.last(), Some(&Call::CommitInSync(10)));
+        assert_eq!(commits(&calls), [10]);
+    }
+
+    /// CopperList 10 fails after the failure of 12 was seen.
+    #[test]
+    fn test_failure_point_goes_down_between_passes() {
+        let (mut core, mut env) = launched(3, 3);
+        env.failure = Some(12);
+        assert_eq!(env.pass(&mut core).0, DispatchPass::Continue);
+
+        env.failure = Some(10);
+        env.completed = 11;
+        let (outcome, calls) = env.pass(&mut core);
+        assert_eq!(outcome, DispatchPass::Exit);
+        assert!(commits(&calls).is_empty());
+    }
+
+    #[test]
+    fn test_checkpoint_mismatch_exits_without_committing() {
+        for failure in [None, Some(11)] {
+            let (mut core, mut env) = launched(2, 2);
+            env.completed = 11;
+            env.failure = failure;
+            env.in_sync = false;
+            let (outcome, calls) = env.pass(&mut core);
+            assert_eq!(outcome, DispatchPass::Exit);
+            assert_eq!(calls.last(), Some(&Call::CommitInSync(10)));
+        }
     }
 
     #[test]
@@ -700,12 +631,12 @@ mod tests {
                 Call::ProgressGeneration,
                 Call::TryReclaimStorage,
                 Call::TryReclaimStorage,
-                Call::TakeFailure,
                 Call::CompletionReady(10),
+                Call::CompletionReady(11),
+                Call::FailurePoint,
                 Call::CommitInSync(10),
                 Call::Commit(10),
                 Call::ReleaseCommit(11),
-                Call::CompletionReady(11),
                 Call::StopRequested,
                 Call::DeadlineRemaining,
                 Call::TryLaunch(12),

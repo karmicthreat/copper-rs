@@ -75,6 +75,10 @@ runs:
       if: inputs.task == 'test' && inputs.cuda != 'true'
       shell: bash
       run: cargo +${{ inputs.toolchain }} test -p cu29 --features parallel-rt,disable-critical-update-checks --test parallel_rate_deadline
+    - name: Test how the parallel runtime ends after a failure
+      if: inputs.task == 'test' && inputs.cuda != 'true'
+      shell: bash
+      run: cargo +${{ inputs.toolchain }} test -p cu29 --features parallel-rt,disable-critical-update-checks --test parallel_failure_exit
     - name: Test parallel runtime decisions and schedule checker
       if: inputs.task == 'test' && inputs.cuda != 'true'
       shell: bash

@@ -13,6 +13,7 @@ use crate::planner::StepPrecedence;
 use crate::planner::assemble_runtime_plan_for_mission;
 use alloc::format;
 use alloc::vec;
+use core::cell::Cell;
 use core::time::Duration;
 use cu29_clock::CuDuration;
 use cu29_traits::CuError;
@@ -54,6 +55,15 @@ fn pipeline_with_capacity(max_in_flight: usize, storage_slots: usize) -> Distrib
 /// Source and sink of two CopperLists per cycle. `workers` and `dependencies` index
 /// source(CL 0), sink(CL 0), source(CL 1), sink(CL 1).
 fn two_copperlist_cycle(workers: &str, dependencies: &str) -> DistributedSchedule {
+    two_copperlist_cycle_with_sink("", workers, dependencies)
+}
+
+/// [`two_copperlist_cycle`] with more fields for the sink task, such as its kind.
+fn two_copperlist_cycle_with_sink(
+    sink: &str,
+    workers: &str,
+    dependencies: &str,
+) -> DistributedSchedule {
     schedule(&format!(
         r#"(
             runtime: (planner: (kind: ExplicitSchedule, config: {{"plan": (missions: {{
@@ -70,10 +80,21 @@ fn two_copperlist_cycle(workers: &str, dependencies: &str) -> DistributedSchedul
                     dependencies: [{dependencies}],
                 ),
             }})}})),
-            tasks: [(id: "source", type: "Source"), (id: "sink", type: "Sink")],
+            tasks: [(id: "source", type: "Source"), (id: "sink", type: "Sink"{sink})],
             cnx: [(src: "source", dst: "sink", msg: "u32")],
         )"#
     ))
+}
+
+/// The sink is stateless, and its worker runs the one of the newer CopperList first.
+fn newest_sink_first() -> DistributedSchedule {
+    two_copperlist_cycle_with_sink(
+        ", kind: stateless_task",
+        r#"(id: "sources", placement: (kind: "thread"), steps: [0, 2]),
+           (id: "sinks", placement: (kind: "thread"), steps: [3, 1])"#,
+        "(from: 0, to: 1, cycle_lag: 0), (from: 2, to: 3, cycle_lag: 0), (from: 0, to: 2, cycle_lag: 0),
+         (from: 2, to: 0, cycle_lag: 1)",
+    )
 }
 
 /// Both sources run before the older CopperList's sink, as in
@@ -236,17 +257,7 @@ fn violation(report: CheckReport) -> Violation {
     report.violation.expect("a violation")
 }
 
-/// Checks that the search finds a deadlock in which the dispatcher waits without
-/// timeout for CopperList 0.
-fn assert_dispatcher_waits_forever(
-    schedule: &DistributedSchedule,
-    options: &CheckOptions,
-) -> Violation {
-    let violation = violation(check_schedule(schedule, options).expect("check"));
-    assert_waits_for_copperlist_0(&violation);
-    violation
-}
-
+/// Checks for a deadlock in which the dispatcher waits without timeout for CopperList 0.
 fn assert_waits_for_copperlist_0(violation: &Violation) {
     assert_eq!(violation.kind, ViolationKind::Deadlock);
     assert!(!violation.trace.is_empty());
@@ -316,7 +327,6 @@ fn test_abort_races_of_parallel_stages_are_verified() {
     assert_verified(&fork_join(), &options);
 }
 
-/// No worker of this graph can fail on an older CopperList after another one failed.
 #[test]
 fn test_fork_join_with_two_failures_is_verified() {
     let options = CheckOptions {
@@ -324,18 +334,6 @@ fn test_fork_join_with_two_failures_is_verified() {
         ..with_failures(2, Faults::default())
     };
     assert_verified(&fork_join(), &options);
-}
-
-/// A failed stage hangs these schedules: see
-/// [`test_finds_hang_when_the_failed_worker_owns_an_older_copperlist`].
-#[test]
-fn test_two_copperlist_cycles_with_one_other_failure_are_verified() {
-    let faults = Faults {
-        stage: false,
-        ..Faults::default()
-    };
-    assert_verified(&explicit(), &with_failures(1, faults));
-    assert_verified(&ring(), &with_failures(1, faults));
 }
 
 #[test]
@@ -379,120 +377,92 @@ fn test_run_can_start_at_any_copperlist() {
     assert_verified(&ring(), &options);
 }
 
-// The `finds_hang` tests assert that the runtime still has the hang. When it is fixed
-// they fail: replace the assertion with `assert_verified`.
+// The next four graphs hung when a step that an older CopperList needs never ran after a
+// failure. The faults below bring two of these hangs back.
 
-/// Only the first error is kept. The dispatcher waits for an older CopperList whose
-/// worker failed after it.
+/// The sink can fail on CopperList 0 after the source failed on CopperList 1, and a worker can
+/// fail to start after a stage failed.
 #[test]
-fn test_finds_hang_of_two_failed_stages() {
-    let violation = assert_dispatcher_waits_forever(&pipeline(), &with_failures(2, STAGE_FAULTS));
-    assert_eq!(
-        worker_places(&violation),
-        [
-            "exited after error on CopperList 1",
-            "exited after error on CopperList 0"
-        ]
-    );
+fn test_pipeline_with_two_failures_is_verified() {
+    assert_verified(&pipeline(), &with_failures(2, STAGE_FAULTS));
+    assert_verified(&pipeline(), &with_failures(2, Faults::default()));
 }
 
-/// The same with a worker that fails to start late, after a stage failed.
+/// The worker that fails on CopperList 1 still owes a step of CopperList 0.
 #[test]
-fn test_finds_hang_of_a_failed_stage_and_a_failed_start() {
-    let violation =
-        assert_dispatcher_waits_forever(&pipeline(), &with_failures(2, Faults::default()));
-    assert!(
-        violation
-            .trace
-            .iter()
-            .any(|line| line.ends_with("placement fails")),
-        "{violation}"
-    );
-}
-
-/// The worker exits on CopperList 1 with a step of CopperList 0 left.
-#[test]
-fn test_finds_hang_when_the_failed_worker_owns_an_older_copperlist() {
-    let violation = assert_dispatcher_waits_forever(&explicit(), &with_failures(1, STAGE_FAULTS));
-    assert_eq!(
-        worker_places(&violation),
-        ["exited after error on CopperList 1"]
-    );
-
-    // Here the other worker is healthy and waits for the failed one.
-    let violation = assert_dispatcher_waits_forever(&ring(), &with_failures(1, STAGE_FAULTS));
-    let places = worker_places(&violation);
-    assert!(places[0].starts_with("parked in wait_progress(worker 1"));
-    assert_eq!(places[1], "exited after error on CopperList 1");
-}
-
-/// The filter fails on CopperList 1 before CopperList 2 is launched. The healthy worker exits
-/// at its source step on CopperList 2 with the sink step of CopperList 0 left. Only the filter
-/// can fail here: a failed source is the hang above.
-#[test]
-fn test_finds_hang_when_a_healthy_worker_owns_an_older_copperlist() {
-    let schedule = three_copperlist_cycle();
-    let steps = schedule.worker_steps().unwrap();
-    let mut tables = ScheduleTables::from_distributed(&schedule, &steps).unwrap();
-    let filter = tables.stages[1][0];
-    for (stage, fallible) in tables.fallible.iter_mut().enumerate() {
-        *fallible = stage == filter;
+fn test_failed_worker_finishes_older_copperlists() {
+    for schedule in [explicit(), ring()] {
+        assert_verified(&schedule, &with_failures(1, Faults::default()));
     }
-    let options = with_failures(1, STAGE_FAULTS);
-    let violation = violation(explore::<Shipped>(&tables, &options).expect("check"));
-    assert_waits_for_copperlist_0(&violation);
-    assert_eq!(
-        worker_places(&violation),
-        ["exited", "exited after error on CopperList 1"]
+    let two_failures = CheckOptions {
+        aborts: 0,
+        ..with_failures(2, Faults::default())
+    };
+    assert_verified(&explicit(), &two_failures);
+    assert_verified(&ring(), &two_failures);
+}
+
+/// The filter fails on CopperList 1 before CopperList 2 is launched. The healthy worker goes
+/// on past its source step on CopperList 2 to the sink step of CopperList 0.
+#[test]
+fn test_healthy_worker_finishes_older_copperlists() {
+    assert_verified(
+        &three_copperlist_cycle(),
+        &with_failures(1, Faults::default()),
     );
 }
 
-/// After a failure on CopperList 1, a wrong checkpoint at CopperList 0 stops the commit
-/// but not the loop. One worker rules out the two hangs above. Generated code cannot
-/// get a wrong checkpoint, so this needs an injected one.
+/// The source fails on CopperList 1 and its worker has no later step that is launched. The
+/// sink step of CopperList 1 waits for the progress of the failed step, and the sink step of
+/// CopperList 0 comes after it, so the failed step has to publish its progress.
 #[test]
-fn test_finds_hang_of_a_wrong_checkpoint_after_a_failure() {
-    let chain = single_worker();
-    assert_verified(&chain, &with_failures(2, Faults::default()));
+fn test_failed_step_releases_a_worker_that_owes_an_older_copperlist() {
+    let schedule = newest_sink_first();
+    assert_verified(&schedule, &with_failures(0, NO_FAULTS));
+    assert_verified(&schedule, &with_failures(1, Faults::default()));
+}
 
+/// After a failure on CopperList 1, the checkpoint is wrong at CopperList 0. Generated code
+/// cannot get a wrong checkpoint, so this needs an injected one.
+#[test]
+fn test_wrong_checkpoint_after_a_failure_is_verified() {
     let faults = Faults {
         checkpoint: true,
         ..STAGE_FAULTS
     };
-    let violation = assert_dispatcher_waits_forever(&chain, &with_failures(2, faults));
-    assert!(
-        violation
-            .trace
-            .iter()
-            .any(|line| line.ends_with("commit_in_sync(0) -> false")),
-        "{violation}"
-    );
+    assert_verified(&single_worker(), &with_failures(2, faults));
+    assert_verified(&pipeline(), &with_failures(2, faults));
 }
 
-/// The dispatcher leaves before it reads the failure of a worker that had no work yet.
+/// A worker fails to start while the dispatcher leaves a run that launched nothing.
 #[test]
-fn test_finds_lost_startup_error_of_an_idle_run() {
+fn test_startup_error_of_an_idle_run_is_reported() {
     let options = CheckOptions {
         require_idle_startup_error: true,
         ..with_failures(1, Faults::default())
     };
-    let violation = violation(check_schedule(&pipeline(), &options).expect("check"));
-    assert_eq!(violation.kind, ViolationKind::RunResult);
-    assert!(
-        !violation
-            .trace
-            .iter()
-            .any(|line| line.contains("try_launch")),
-        "{violation}"
-    );
+    assert_verified(&pipeline(), &options);
 }
 
-/// Reads the rate deadline twice per pass.
+/// A worker that takes no part in CopperList 0 fails to start after that one committed.
+#[test]
+fn test_late_startup_failure_after_a_commit_is_verified() {
+    let schedule = two_copperlist_cycle(
+        r#"(id: "even", placement: (kind: "thread"), steps: [0, 1]),
+           (id: "odd", placement: (kind: "thread"), steps: [2, 3])"#,
+        "(from: 0, to: 2, cycle_lag: 0), (from: 1, to: 3, cycle_lag: 0),
+         (from: 2, to: 0, cycle_lag: 1), (from: 3, to: 1, cycle_lag: 1)",
+    );
+    assert_verified(&schedule, &with_failures(1, Faults::default()));
+}
+
+/// Reads the rate deadline again for the wait. If it passes after the first read, nothing is
+/// launched and nothing ends the wait. The dispatcher once did that.
 struct TwoDeadlineReads;
 
 impl ScheduleLogic for TwoDeadlineReads {
     fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
-        core.pass_with_two_deadline_reads(env)
+        core.pass(&mut FaultyEnv::new(env, EnvFault::SecondDeadlineRead))
     }
 }
 
@@ -648,13 +618,16 @@ fn test_report_tells_what_the_search_reached() {
     assert!(reached(&output, 3).storage_refusal);
 }
 
-/// Forgets that a failure ended launching.
+/// Launches one CopperList more after a failure if the window has room for it.
 struct LaunchesAfterFailure;
 
 impl ScheduleLogic for LaunchesAfterFailure {
     fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
         let pass = core.pass(env)?;
-        core.resume_launching_after_failure();
+        let failed = core.stop_launching() && core.stop_request() == StopRequest::None;
+        if failed && core.in_flight() < 3 {
+            env.try_launch(core.next_commit_clid() + core.in_flight() as u64)?;
+        }
         Ok(pass)
     }
 }
@@ -672,9 +645,7 @@ fn test_finds_launch_after_a_failure() {
     let found = violation_of::<LaunchesAfterFailure>(&schedule, &options);
     assert_eq!(found.kind, ViolationKind::LaunchSafety);
     assert!(
-        found
-            .detail
-            .ends_with("after the dispatcher took a failure"),
+        found.detail.ends_with("after the dispatcher saw a failure"),
         "{found}"
     );
     assert_verified(&schedule, &options);
@@ -686,12 +657,27 @@ enum EnvFault {
     IgnoredDeadline,
     /// The generation for the wait is read right before the wait, not before the checks.
     LateGeneration,
+    /// The wait reads the rate deadline again.
+    SecondDeadlineRead,
+    /// The failure point is read at the start of the pass, not after the completion checks.
+    EarlyFailurePoint,
 }
 
 /// Passes the calls of the dispatcher on, except for one fault.
 struct FaultyEnv<'a, E> {
     env: &'a mut E,
     fault: EnvFault,
+    early_failure_point: Option<u64>,
+}
+
+impl<'a, E: DispatchEnv> FaultyEnv<'a, E> {
+    fn new(env: &'a mut E, fault: EnvFault) -> Self {
+        Self {
+            env,
+            fault,
+            early_failure_point: None,
+        }
+    }
 }
 
 impl<E: DispatchEnv> DispatchEnv for FaultyEnv<'_, E> {
@@ -699,19 +685,26 @@ impl<E: DispatchEnv> DispatchEnv for FaultyEnv<'_, E> {
         if self.fault == EnvFault::LateGeneration {
             return 0;
         }
-        self.env.progress_generation()
+        let generation = self.env.progress_generation();
+        if self.fault == EnvFault::EarlyFailurePoint {
+            self.early_failure_point = self.env.failure_point();
+        }
+        generation
     }
 
     fn try_reclaim_storage(&mut self) -> CuResult<bool> {
         self.env.try_reclaim_storage()
     }
 
-    fn take_failure(&mut self) -> Option<u64> {
-        self.env.take_failure()
-    }
-
     fn completion_ready(&mut self, clid: u64) -> bool {
         self.env.completion_ready(clid)
+    }
+
+    fn failure_point(&mut self) -> Option<u64> {
+        if self.fault == EnvFault::EarlyFailurePoint {
+            return self.early_failure_point;
+        }
+        self.env.failure_point()
     }
 
     fn commit_in_sync(&mut self, clid: u64) -> bool {
@@ -765,6 +758,13 @@ impl<E: DispatchEnv> DispatchEnv for FaultyEnv<'_, E> {
         } else {
             observed
         };
+        let wait = match wait {
+            WaitFor::Deadline(_) if self.fault == EnvFault::SecondDeadlineRead => self
+                .env
+                .deadline_remaining()
+                .map_or(WaitFor::Progress, WaitFor::Deadline),
+            wait => wait,
+        };
         self.env.wait_for_progress(observed, wait);
     }
 
@@ -777,8 +777,7 @@ struct LaunchesBeforeDeadline;
 
 impl ScheduleLogic for LaunchesBeforeDeadline {
     fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
-        let fault = EnvFault::IgnoredDeadline;
-        core.pass(&mut FaultyEnv { env, fault })
+        core.pass(&mut FaultyEnv::new(env, EnvFault::IgnoredDeadline))
     }
 }
 
@@ -800,8 +799,7 @@ struct ReadsGenerationLate;
 
 impl ScheduleLogic for ReadsGenerationLate {
     fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
-        let fault = EnvFault::LateGeneration;
-        core.pass(&mut FaultyEnv { env, fault })
+        core.pass(&mut FaultyEnv::new(env, EnvFault::LateGeneration))
     }
 }
 
@@ -830,31 +828,78 @@ fn test_finds_lost_wakeup_of_a_late_generation_read() {
     assert!(report.is_verified(), "{report}");
 }
 
+struct ReadsFailurePointEarly;
+
+impl ScheduleLogic for ReadsFailurePointEarly {
+    fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
+        core.pass(&mut FaultyEnv::new(env, EnvFault::EarlyFailurePoint))
+    }
+}
+
+/// The last stage of a CopperList fails between the two reads. The CopperList then looks
+/// complete and healthy.
+#[test]
+fn test_finds_commit_of_a_failed_copperlist() {
+    let options = with_failures(1, STAGE_FAULTS);
+    let found = violation_of::<ReadsFailurePointEarly>(&pipeline(), &options);
+    assert_eq!(found.kind, ViolationKind::CommitSafety);
+    assert!(
+        found.detail.ends_with("commits after CopperList 0 failed"),
+        "{found}"
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaneFault {
     /// An abort is not recorded.
     LostAbort,
     /// The stage runs without a look at the abort flag.
     UnreadAbort,
+    /// The failure point is read before the waits, not after them.
+    EarlyFailurePoint,
+    /// A worker exits after its own failure and publishes no progress.
+    ExitAfterFailure,
+    /// A worker exits at the first step whose CopperList is not launched.
+    ExitWhenNotLaunched,
 }
 
 /// Passes the calls of a worker on, except for one fault.
 struct FaultyLanes<'a, L> {
     lanes: &'a L,
     fault: LaneFault,
+    early_failure_point: Cell<u64>,
+    exits: Cell<bool>,
 }
 
 impl<L: WorkerLanes> WorkerLanes for FaultyLanes<'_, L> {
     fn wait_admitted(&self, clid: u64) -> Option<*mut u8> {
-        self.lanes.wait_admitted(clid)
+        let culist = self.lanes.wait_admitted(clid);
+        match self.fault {
+            LaneFault::EarlyFailurePoint if culist.is_some() => {
+                self.early_failure_point.set(self.lanes.failure_point());
+            }
+            LaneFault::ExitWhenNotLaunched => self.exits.set(culist.is_none()),
+            _ => {}
+        }
+        culist
+    }
+
+    fn next_admission(&self) -> u64 {
+        if self.exits.get() {
+            return 0;
+        }
+        self.lanes.next_admission()
     }
 
     fn wait_progress(&self, worker: usize, target: u64) -> bool {
         self.lanes.wait_progress(worker, target)
     }
 
-    fn is_shut_down(&self) -> bool {
-        self.lanes.is_shut_down()
+    fn failure_point(&self) -> u64 {
+        if self.fault == LaneFault::EarlyFailurePoint {
+            return self.early_failure_point.get();
+        }
+        self.lanes.failure_point()
     }
 
     fn is_aborted(&self, clid: u64) -> bool {
@@ -869,6 +914,7 @@ impl<L: WorkerLanes> WorkerLanes for FaultyLanes<'_, L> {
 
     fn publish_error(&self, clid: u64, error: CuError) {
         self.lanes.publish_error(clid, error);
+        self.exits.set(self.fault == LaneFault::ExitAfterFailure);
     }
 
     fn publish_progress(
@@ -878,59 +924,87 @@ impl<L: WorkerLanes> WorkerLanes for FaultyLanes<'_, L> {
         dependent_workers: &[usize],
         terminal: bool,
     ) {
-        self.lanes
-            .publish_progress(worker, progress, dependent_workers, terminal);
+        if !self.exits.get() {
+            self.lanes
+                .publish_progress(worker, progress, dependent_workers, terminal);
+        }
     }
 }
 
-struct LosesAborts;
+/// Defines worker logic with one [`LaneFault`].
+macro_rules! faulty_worker {
+    ($name:ident, $fault:expr) => {
+        struct $name;
 
-impl ScheduleLogic for LosesAborts {
-    fn run_step<L, S>(
-        lanes: &L,
-        step: &WorkerStep<'_>,
-        first_clid: u64,
-        cycle: u64,
-        run_stage: S,
-    ) -> WorkerPass
-    where
-        L: WorkerLanes,
-        S: FnOnce(u64, *mut u8) -> ProcessStepResult,
-    {
-        let fault = LaneFault::LostAbort;
-        run_worker_step(
-            &FaultyLanes { lanes, fault },
-            step,
-            first_clid,
-            cycle,
-            run_stage,
-        )
-    }
+        impl ScheduleLogic for $name {
+            fn run_step<L, S>(
+                lanes: &L,
+                step: &WorkerStep<'_>,
+                first_clid: u64,
+                cycle: u64,
+                run_stage: S,
+            ) -> WorkerPass
+            where
+                L: WorkerLanes,
+                S: FnOnce(u64, *mut u8) -> ProcessStepResult,
+            {
+                let lanes = FaultyLanes {
+                    lanes,
+                    fault: $fault,
+                    early_failure_point: Cell::new(0),
+                    exits: Cell::new(false),
+                };
+                let pass = run_worker_step(&lanes, step, first_clid, cycle, run_stage);
+                if lanes.exits.get() {
+                    WorkerPass::Exit
+                } else {
+                    pass
+                }
+            }
+        }
+    };
 }
 
-struct IgnoresAborts;
+faulty_worker!(LosesAborts, LaneFault::LostAbort);
+faulty_worker!(IgnoresAborts, LaneFault::UnreadAbort);
+faulty_worker!(ReadsFailurePointBeforeWaits, LaneFault::EarlyFailurePoint);
+faulty_worker!(ExitsAfterFailure, LaneFault::ExitAfterFailure);
+faulty_worker!(ExitsWhenNotLaunched, LaneFault::ExitWhenNotLaunched);
 
-impl ScheduleLogic for IgnoresAborts {
-    fn run_step<L, S>(
-        lanes: &L,
-        step: &WorkerStep<'_>,
-        first_clid: u64,
-        cycle: u64,
-        run_stage: S,
-    ) -> WorkerPass
-    where
-        L: WorkerLanes,
-        S: FnOnce(u64, *mut u8) -> ProcessStepResult,
-    {
-        let fault = LaneFault::UnreadAbort;
-        run_worker_step(
-            &FaultyLanes { lanes, fault },
-            step,
-            first_clid,
-            cycle,
-            run_stage,
-        )
-    }
+#[test]
+fn test_finds_failure_point_read_before_the_waits() {
+    let options = with_failures(1, STAGE_FAULTS);
+    let found = violation_of::<ReadsFailurePointBeforeWaits>(&pipeline(), &options);
+    assert_eq!(found.kind, ViolationKind::FailureHandling);
+}
+
+/// The worker exits on CopperList 1 with a step of CopperList 0 left.
+#[test]
+fn test_finds_hang_when_a_failed_worker_exits() {
+    let options = with_failures(1, STAGE_FAULTS);
+    let found = violation_of::<ExitsAfterFailure>(&explicit(), &options);
+    assert_waits_for_copperlist_0(&found);
+    assert_eq!(
+        worker_places(&found),
+        ["exited after error on CopperList 1"]
+    );
+
+    // Here the other worker is healthy and waits for the failed one.
+    let found = violation_of::<ExitsAfterFailure>(&ring(), &options);
+    assert_waits_for_copperlist_0(&found);
+    let places = worker_places(&found);
+    assert!(places[0].starts_with("parked in wait_progress(worker 1"));
+    assert_eq!(places[1], "exited after error on CopperList 1");
+}
+
+/// The filter fails on CopperList 1 before CopperList 2 is launched. The healthy worker exits
+/// at its source step on CopperList 2 with the sink step of CopperList 0 left.
+#[test]
+fn test_finds_hang_when_a_worker_exits_in_the_middle_of_a_cycle() {
+    let options = with_failures(1, STAGE_FAULTS);
+    let found = violation_of::<ExitsWhenNotLaunched>(&three_copperlist_cycle(), &options);
+    assert_waits_for_copperlist_0(&found);
+    assert_eq!(worker_places(&found)[0], "exited");
 }
 
 #[test]
@@ -1043,6 +1117,9 @@ fn test_quick_preset_verifies_small_graphs() {
         pipeline_with_capacity(2, 4),
         fork_join(),
         single_worker(),
+        explicit(),
+        ring(),
+        three_copperlist_cycle(),
     ] {
         let report = check_schedule_preset(&schedule, Preset::Quick).expect("check");
         std::println!("{report}");
@@ -1052,29 +1129,25 @@ fn test_quick_preset_verifies_small_graphs() {
     }
 }
 
-/// One failed stage hangs these schedules: see
-/// [`test_finds_hang_when_the_failed_worker_owns_an_older_copperlist`]. When that is fixed
-/// this fails: move them to [`test_quick_preset_verifies_small_graphs`].
 #[test]
-fn test_quick_preset_finds_the_hang_of_two_copperlist_cycles() {
-    for schedule in [explicit(), ring()] {
-        let report = check_schedule_preset(&schedule, Preset::Quick).expect("check");
-        let [failure, abort] = &report.searches[..] else {
-            panic!("two searches");
-        };
-        let violation = failure.report.violation.as_ref().expect("the known hang");
-        assert_eq!(violation.kind, ViolationKind::Deadlock);
-        assert!(abort.report.is_verified(), "{report}");
-        assert_eq!(
-            report.failure().as_deref(),
-            Some("The search 'one failure' found a violation")
-        );
-        assert!(
-            format!("{report}")
-                .contains("Quick: 1 of 2 searches exhaustive, VIOLATION: [\"one failure\"], "),
-            "{report}"
-        );
-    }
+fn test_quick_preset_reports_a_violation() {
+    let schedule = pipeline();
+    let steps = schedule.worker_steps().unwrap();
+    let mut tables = ScheduleTables::from_distributed(&schedule, &steps).unwrap();
+    tables.completion[0].pop();
+    let searches = Preset::Quick.searches(2, 1);
+    let report = check_searches(&tables, Preset::Quick, searches).expect("check");
+    assert!(!report.is_verified());
+    assert_eq!(
+        report.failure().as_deref(),
+        Some("The search 'one failure' found a violation")
+    );
+    assert!(
+        format!("{report}").contains(
+            "Quick: 0 of 2 searches exhaustive, VIOLATION: [\"one failure\", \"one abort\"], "
+        ),
+        "{report}"
+    );
 }
 
 /// Runs the list of `preset` with a budget that no search fits.
@@ -1122,10 +1195,10 @@ fn test_extensive_preset_only_reports_a_search_that_is_too_large() {
     let report = exhausted_preset(Preset::Extensive);
     assert!(!report.is_verified());
     assert_eq!(report.failure(), None);
-    assert_eq!((report.searches.len(), report.left_out.len()), (5, 0));
+    assert_eq!((report.searches.len(), report.left_out.len()), (6, 0));
     let text = format!("{report}");
     assert!(
-        text.contains("\nExtensive: 0 of 5 searches exhaustive, INCOMPLETE: "),
+        text.contains("\nExtensive: 0 of 6 searches exhaustive, INCOMPLETE: "),
         "{text}"
     );
 }
@@ -1139,7 +1212,11 @@ fn test_extensive_preset_leaves_out_covered_searches() {
     let names: Vec<_> = report.searches.iter().map(|search| search.name).collect();
     assert_eq!(
         names,
-        ["one failure and one abort", "longer run, one failure"]
+        [
+            "one failure and one abort",
+            "two failures",
+            "longer run, one failure"
+        ]
     );
     assert_eq!(report.left_out.len(), 3);
     assert!(
@@ -1152,19 +1229,6 @@ fn test_extensive_preset_leaves_out_covered_searches() {
         format!("{report}").contains("(no window of 3 in this schedule)' is part of"),
         "{report}"
     );
-}
-
-/// Two failures still hang the runtime. A later change fixes that and lifts this limit.
-#[test]
-fn test_presets_ask_for_one_failure_at_most() {
-    for preset in [Preset::Quick, Preset::Extensive] {
-        for built in 1..=9 {
-            for cycle in 1..=built {
-                let searches = preset.searches(built, cycle as u32);
-                assert!(searches.iter().all(|search| search.options.failures <= 1));
-            }
-        }
-    }
 }
 
 /// The window can only hold a launch back in a run of more CopperLists.
@@ -1246,6 +1310,21 @@ fn test_reduction_keeps_the_verdict_of_explicit_schedules() {
 }
 
 #[test]
+fn test_reduction_keeps_the_verdict_of_a_three_copperlist_cycle() {
+    let options = |failures, faults| CheckOptions {
+        copperlists: 3,
+        aborts: 0,
+        rate_limit: RateLimit::Off,
+        window: Window::AsBuilt,
+        ..with_failures(failures, faults)
+    };
+    let schedule = three_copperlist_cycle();
+    assert_same_verdict::<Shipped>(&schedule, &options(0, NO_FAULTS));
+    assert_same_verdict::<Shipped>(&schedule, &options(1, Faults::default()));
+    assert_same_verdict::<ExitsWhenNotLaunched>(&schedule, &options(1, STAGE_FAULTS));
+}
+
+#[test]
 fn test_reduction_keeps_the_verdict_with_asynchronous_output() {
     let options = CheckOptions {
         copperlists: 2,
@@ -1296,6 +1375,10 @@ fn test_reduction_keeps_the_verdict_of_faulty_logic() {
     };
     let wide = pipeline_with_capacity(3, 4);
     assert_same_verdict::<LaunchesAfterFailure>(&wide, &failure);
+    assert_same_verdict::<ReadsFailurePointEarly>(&pipeline(), &failure);
+    assert_same_verdict::<ReadsFailurePointBeforeWaits>(&pipeline(), &failure);
+    assert_same_verdict::<ExitsAfterFailure>(&explicit(), &failure);
+    assert_same_verdict::<ExitsAfterFailure>(&ring(), &failure);
     let idle = CheckOptions {
         require_idle_startup_error: true,
         ..with_failures(1, Faults::default())
@@ -1441,8 +1524,8 @@ fn test_search_size_per_window() {
     }
 }
 
-/// Prints the size and the time of every preset search for two to four workers. A debug
-/// build runs [`Preset::Quick`] only.
+/// Prints the size and the time of every preset search for two to four workers, and of a
+/// quick search with two failures. A debug build leaves out [`Preset::Extensive`].
 #[test]
 #[ignore = "takes minutes in a release build"]
 fn test_search_size_per_preset() {
@@ -1451,7 +1534,19 @@ fn test_search_size_per_preset() {
     } else {
         &[Preset::Quick, Preset::Extensive]
     };
+    let two_failures = {
+        let mut searches = Preset::Quick.searches(8, 1);
+        searches.truncate(1);
+        searches[0].name = "two failures";
+        searches[0].options.failures = 2;
+        searches
+    };
     for workers in 2..=4 {
+        let schedule = chain(workers, 8);
+        let steps = schedule.worker_steps().unwrap();
+        let tables = ScheduleTables::from_distributed(&schedule, &steps).unwrap();
+        let report = check_searches(&tables, Preset::Quick, two_failures.clone()).expect("check");
+        std::println!("{workers} workers, two failures\n{report}");
         for &preset in presets {
             let report = check_schedule_preset(&chain(workers, 8), preset).expect("check");
             for SearchReport {
@@ -1477,19 +1572,12 @@ fn test_search_size_per_preset() {
 #[ignore = "only prints the size of the search"]
 fn test_search_size_of_outside_parks() {
     let options = with_failures(1, Faults::default());
-    let no_stage_faults = CheckOptions {
-        faults: Faults {
-            stage: false,
-            ..Faults::default()
-        },
-        ..options.clone()
-    };
-    for (name, schedule, options) in [
-        ("pipeline", pipeline(), &options),
-        ("spare storage", pipeline_with_capacity(2, 4), &options),
-        ("fork-join", fork_join(), &options),
-        ("explicit", explicit(), &no_stage_faults),
-        ("ring", ring(), &no_stage_faults),
+    for (name, schedule) in [
+        ("pipeline", pipeline()),
+        ("spare storage", pipeline_with_capacity(2, 4)),
+        ("fork-join", fork_join()),
+        ("explicit", explicit()),
+        ("ring", ring()),
     ] {
         let states = [false, true].map(|outside_parks| {
             let options = CheckOptions {
@@ -1596,7 +1684,7 @@ impl LanePair {
         } = self;
         assert_eq!(model.progress_generation(), lanes.progress_generation());
         assert_eq!(model.next_admission(), lanes.next_admission());
-        assert_eq!(model.is_shut_down(), lanes.is_shut_down());
+        assert_eq!(model.failure_point(), lanes.failure_point());
         for (worker, &progress) in progress.iter().enumerate() {
             for target in [progress, progress + 1] {
                 assert_eq!(

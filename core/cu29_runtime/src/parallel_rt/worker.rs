@@ -30,11 +30,16 @@ pub trait WorkerLanes {
     /// will not be admitted.
     fn wait_admitted(&self, clid: u64) -> Option<*mut u8>;
 
+    /// The CopperList after the last admitted one. Read only when [`Self::wait_admitted`]
+    /// returned `None`.
+    fn next_admission(&self) -> u64;
+
     /// Blocks until `worker` published `target`, or returns `false` on shutdown.
     fn wait_progress(&self, worker: usize, target: u64) -> bool;
 
-    /// Whether the workers have to leave without finishing admitted CopperLists.
-    fn is_shut_down(&self) -> bool;
+    /// The CopperList from which on stages are skipped: the lowest failed one, `u64::MAX`
+    /// when none failed, or 0 after the shutdown.
+    fn failure_point(&self) -> u64;
 
     /// Whether an earlier step aborted `clid`.
     fn is_aborted(&self, clid: u64) -> bool;
@@ -63,13 +68,18 @@ impl WorkerLanes for LaneExecutor {
     }
 
     #[inline]
+    fn next_admission(&self) -> u64 {
+        LaneExecutor::next_admission(self)
+    }
+
+    #[inline]
     fn wait_progress(&self, worker: usize, target: u64) -> bool {
         LaneExecutor::wait_progress(self, worker, target)
     }
 
     #[inline]
-    fn is_shut_down(&self) -> bool {
-        LaneExecutor::is_shut_down(self)
+    fn failure_point(&self) -> u64 {
+        LaneExecutor::failure_point(self)
     }
 
     #[inline]
@@ -151,6 +161,11 @@ pub struct StepPublish<'a> {
 
 /// Runs `step` in `cycle`. `run_stage` gets the CopperList id and its storage, and
 /// turns a panic of the stage into an error.
+///
+/// After a failure the worker goes on, because a later step can be on an older CopperList
+/// that still has to commit. It runs the stages of the CopperLists before the failure point,
+/// skips the others, and publishes its progress in both cases. It exits at the first cycle
+/// of which nothing was launched.
 #[doc(hidden)]
 #[inline]
 pub fn run_worker_step<L, S>(
@@ -164,33 +179,30 @@ where
     L: WorkerLanes,
     S: FnOnce(u64, *mut u8) -> ProcessStepResult,
 {
-    let clid = first_clid + cycle * step.copperlists_per_cycle + step.copperlist_offset;
-    let Some(culist) = lanes.wait_admitted(clid) else {
-        return WorkerPass::Exit;
-    };
-    for wait in step.waits {
-        if cycle >= wait.lag {
-            let target = (cycle - wait.lag) * wait.from_length + wait.from_progress;
-            if !lanes.wait_progress(wait.from_worker, target) {
-                return WorkerPass::Exit;
+    let cycle_clid = first_clid + cycle * step.copperlists_per_cycle;
+    let clid = cycle_clid + step.copperlist_offset;
+    if let Some(culist) = lanes.wait_admitted(clid) {
+        for wait in step.waits {
+            if cycle >= wait.lag {
+                let target = (cycle - wait.lag) * wait.from_length + wait.from_progress;
+                if !lanes.wait_progress(wait.from_worker, target) {
+                    return WorkerPass::Exit;
+                }
             }
         }
-    }
-    if lanes.is_shut_down() {
-        return WorkerPass::Exit;
-    }
-    let outcome = if lanes.is_aborted(clid) {
-        Ok(ProcessStepOutcome::Continue)
-    } else {
-        run_stage(clid, culist)
-    };
-    match outcome {
-        Ok(ProcessStepOutcome::Continue) => {}
-        Ok(ProcessStepOutcome::AbortCopperList) => lanes.abort(clid),
-        Err(error) => {
-            lanes.publish_error(clid, error);
-            return WorkerPass::Exit;
+        // Read after the waits. A worker that skipped an earlier stage of this CopperList
+        // read a failure point at or below it before it published the progress that ends the
+        // wait here, so this read sees it too. A read before the waits could miss it and run
+        // a stage without its input.
+        if clid < lanes.failure_point() && !lanes.is_aborted(clid) {
+            match run_stage(clid, culist) {
+                Ok(ProcessStepOutcome::Continue) => {}
+                Ok(ProcessStepOutcome::AbortCopperList) => lanes.abort(clid),
+                Err(error) => lanes.publish_error(clid, error),
+            }
         }
+    } else if lanes.next_admission() <= cycle_clid {
+        return WorkerPass::Exit;
     }
     if let Some(publish) = &step.publish {
         lanes.publish_progress(
@@ -215,7 +227,8 @@ mod tests {
     enum Call {
         WaitAdmitted(u64),
         WaitProgress(usize, u64),
-        IsShutDown,
+        NextAdmission,
+        FailurePoint,
         IsAborted(u64),
         Stage(u64),
         Abort(u64),
@@ -229,7 +242,8 @@ mod tests {
         admitted: bool,
         /// The worker whose progress never arrives.
         stalled_worker: Option<usize>,
-        shut_down: bool,
+        next_admission: u64,
+        failure_point: u64,
         aborted: bool,
     }
 
@@ -239,7 +253,8 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 admitted: true,
                 stalled_worker: None,
-                shut_down: false,
+                next_admission: 0,
+                failure_point: u64::MAX,
                 aborted: false,
             }
         }
@@ -282,9 +297,14 @@ mod tests {
             self.stalled_worker != Some(worker)
         }
 
-        fn is_shut_down(&self) -> bool {
-            self.record(Call::IsShutDown);
-            self.shut_down
+        fn next_admission(&self) -> u64 {
+            self.record(Call::NextAdmission);
+            self.next_admission
+        }
+
+        fn failure_point(&self) -> u64 {
+            self.record(Call::FailurePoint);
+            self.failure_point
         }
 
         fn is_aborted(&self, clid: u64) -> bool {
@@ -358,7 +378,7 @@ mod tests {
                 Call::WaitAdmitted(25),
                 Call::WaitProgress(0, 31),
                 Call::WaitProgress(2, 26),
-                Call::IsShutDown,
+                Call::FailurePoint,
                 Call::IsAborted(25),
                 Call::Stage(25),
                 published(7),
@@ -381,14 +401,31 @@ mod tests {
     }
 
     #[test]
-    fn test_refused_admission_exits_before_the_stage() {
+    fn test_exits_when_nothing_of_the_cycle_is_launched() {
         let lanes = ScriptedLanes {
             admitted: false,
+            next_admission: 14,
             ..Default::default()
         };
-        let (pass, calls) = lanes.run(&STEP, 0, Ok(ProcessStepOutcome::Continue));
+        let (pass, calls) = lanes.run(&STEP, 2, Ok(ProcessStepOutcome::Continue));
         assert_eq!(pass, WorkerPass::Exit);
-        assert_eq!(calls, [Call::WaitAdmitted(11)]);
+        assert_eq!(calls, [Call::WaitAdmitted(15), Call::NextAdmission]);
+    }
+
+    /// Later steps of the cycle can be on the CopperList that was launched.
+    #[test]
+    fn test_goes_on_past_a_copperlist_that_is_not_launched() {
+        let lanes = ScriptedLanes {
+            admitted: false,
+            next_admission: 15,
+            ..Default::default()
+        };
+        let (pass, calls) = lanes.run(&STEP, 2, Ok(ProcessStepOutcome::Continue));
+        assert_eq!(pass, WorkerPass::Continue);
+        assert_eq!(
+            calls,
+            [Call::WaitAdmitted(15), Call::NextAdmission, published(2)]
+        );
     }
 
     #[test]
@@ -403,21 +440,26 @@ mod tests {
     }
 
     #[test]
-    fn test_shutdown_exits_before_the_stage() {
-        let lanes = ScriptedLanes {
-            shut_down: true,
-            ..Default::default()
-        };
-        let (pass, calls) = lanes.run(&STEP, 0, Ok(ProcessStepOutcome::Continue));
-        assert_eq!(pass, WorkerPass::Exit);
-        assert_eq!(
-            calls,
-            [
+    fn test_stage_is_skipped_from_the_failure_point_on() {
+        for (failure_point, runs) in [(0, false), (10, false), (11, false), (12, true)] {
+            let lanes = ScriptedLanes {
+                failure_point,
+                ..Default::default()
+            };
+            let (pass, calls) = lanes.run(&STEP, 0, Ok(ProcessStepOutcome::Continue));
+            assert_eq!(pass, WorkerPass::Continue);
+            let mut expected = [
                 Call::WaitAdmitted(11),
                 Call::WaitProgress(0, 3),
-                Call::IsShutDown
+                Call::FailurePoint,
             ]
-        );
+            .to_vec();
+            if runs {
+                expected.extend([Call::IsAborted(11), Call::Stage(11)]);
+            }
+            expected.push(published(0));
+            assert_eq!(calls, expected, "failure point {failure_point}");
+        }
     }
 
     #[test]
@@ -446,14 +488,18 @@ mod tests {
     }
 
     #[test]
-    fn test_stage_error_exits_without_publishing_progress() {
+    fn test_stage_error_is_reported_before_progress() {
         let error = CuError::from("stage failed");
         let message = error.to_string();
         let (pass, calls) = ScriptedLanes::default().run(&STEP, 0, Err(error));
-        assert_eq!(pass, WorkerPass::Exit);
+        assert_eq!(pass, WorkerPass::Continue);
         assert_eq!(
-            calls[calls.len() - 2..],
-            [Call::Stage(11), Call::PublishError(11, message)]
+            calls[calls.len() - 3..],
+            [
+                Call::Stage(11),
+                Call::PublishError(11, message),
+                published(0)
+            ]
         );
     }
 
@@ -471,7 +517,7 @@ mod tests {
             calls,
             [
                 Call::WaitAdmitted(11),
-                Call::IsShutDown,
+                Call::FailurePoint,
                 Call::IsAborted(11),
                 Call::Stage(11)
             ]

@@ -10,8 +10,8 @@
 //!   its token is set, then makes the call again.
 //! - With `exact` off, two parts of the state are cut down to what a run can tell apart:
 //!   see the module documentation of the check.
-//! - The storage pointer of a CopperList is its id. Keyframe pointers and error values
-//!   are left out.
+//! - The storage pointer of a CopperList is its id, and an error is the id of its
+//!   CopperList. Keyframe pointers are left out.
 
 use crate::curuntime::ProcessStepOutcome;
 use alloc::vec;
@@ -29,13 +29,6 @@ struct LaneSlot {
     aborted: bool,
     /// Also stands for the storage pointer.
     clid: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum FailureSlot {
-    Empty,
-    Ready(u64),
-    Taken,
 }
 
 /// A worker thread before and after `register_worker`.
@@ -57,7 +50,8 @@ pub(super) struct LaneModel {
     /// Park token of the dispatcher thread.
     dispatcher: bool,
     worker_threads: Vec<WorkerThread>,
-    failure: FailureSlot,
+    failure_point: u64,
+    failure: Option<u64>,
 }
 
 impl LaneModel {
@@ -78,7 +72,8 @@ impl LaneModel {
             dispatcher_generation: 0,
             dispatcher: false,
             worker_threads: vec![WorkerThread::Unregistered; workers],
-            failure: FailureSlot::Empty,
+            failure_point: u64::MAX,
+            failure: None,
         }
     }
 
@@ -193,13 +188,10 @@ impl LaneModel {
     }
 
     pub(super) fn request_shutdown(&mut self) {
+        self.failure_point = 0;
         self.shutdown = true;
         self.wake_dispatcher();
         self.wake_all_workers();
-    }
-
-    pub(super) fn is_shut_down(&self) -> bool {
-        self.shutdown
     }
 
     pub(super) fn wait_admitted(&self, clid: u64) -> Wait<Option<u64>> {
@@ -234,10 +226,15 @@ impl LaneModel {
         }
     }
 
+    pub(super) fn failure_point(&self) -> u64 {
+        self.failure_point
+    }
+
     pub(super) fn publish_error(&mut self, clid: u64) {
-        if self.failure == FailureSlot::Empty {
-            self.failure = FailureSlot::Ready(clid);
+        if self.failure.is_none_or(|failed| clid < failed) {
+            self.failure = Some(clid);
         }
+        self.failure_point = self.failure_point.min(clid);
         self.stop_admitting();
         self.wake_dispatcher();
     }
@@ -257,11 +254,7 @@ impl LaneModel {
     }
 
     pub(super) fn take_failure(&mut self) -> Option<u64> {
-        let FailureSlot::Ready(clid) = self.failure else {
-            return None;
-        };
-        self.failure = FailureSlot::Taken;
-        Some(clid)
+        self.failure.take()
     }
 
     pub(super) fn abort(&mut self, clid: u64) {
