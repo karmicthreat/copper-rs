@@ -222,9 +222,9 @@ mod imp {
 #[cfg(all(feature = "std", feature = "parallel-rt"))]
 mod lanes {
     use super::{CachePadded, ProcessStepOutcome, ProcessStepResult};
+    use crate::sync_compat::Mutex;
     use crate::sync_compat::lanes::AtomicBool;
     use crate::sync_compat::lanes::AtomicPtr;
-    use crate::sync_compat::lanes::AtomicU8;
     use crate::sync_compat::lanes::AtomicU64;
     use crate::sync_compat::lanes::AtomicUsize;
     use crate::sync_compat::lanes::OnceLock;
@@ -232,15 +232,10 @@ mod lanes {
     use crate::sync_compat::lanes::spin_loop;
     use crate::sync_compat::lanes::thread;
     use crate::sync_compat::lanes::thread::Thread;
+    use crate::sync_compat::lock;
     use alloc::vec::Vec;
-    use core::cell::UnsafeCell;
     use core::sync::atomic::Ordering;
     use cu29_traits::CuError;
-
-    const ERROR_EMPTY: u8 = 0;
-    const ERROR_WRITING: u8 = 1;
-    const ERROR_READY: u8 = 2;
-    const ERROR_TAKEN: u8 = 3;
 
     #[repr(align(128))]
     struct LaneSlot {
@@ -250,17 +245,6 @@ mod lanes {
         aborted: AtomicBool,
         clid: AtomicU64,
     }
-
-    struct FailureSlot {
-        state: AtomicU8,
-        clid: AtomicU64,
-        error: UnsafeCell<Option<CuError>>,
-    }
-
-    // One worker claims the cell with ERROR_WRITING. The dispatcher reads it
-    // only after the release store of ERROR_READY. Admission stops immediately,
-    // while workers finish CopperLists older than the failing one.
-    unsafe impl Sync for FailureSlot {}
 
     /// Preallocated admission, dependency, and completion state for workers.
     pub struct LaneExecutor {
@@ -274,7 +258,13 @@ mod lanes {
         dispatcher_generation: CachePadded<AtomicU64>,
         dispatcher: Thread,
         worker_threads: Vec<OnceLock<Thread>>,
-        failure: CachePadded<FailureSlot>,
+        /// The lowest CopperList on which a failure was published, `u64::MAX` when there is
+        /// none, or 0 after the shutdown. Workers skip the stages of the CopperLists from
+        /// here on, and the dispatcher does not commit them. It only goes down.
+        failure_point: CachePadded<AtomicU64>,
+        /// The error of the lowest failed CopperList. Locked only when a failure is
+        /// published and once at the end of the run, never across another lane operation.
+        failure: Mutex<Option<(u64, CuError)>>,
     }
 
     impl LaneExecutor {
@@ -305,11 +295,8 @@ mod lanes {
                 dispatcher_generation: CachePadded::new(AtomicU64::new(0)),
                 dispatcher: thread::current(),
                 worker_threads: (0..workers).map(|_| OnceLock::new()).collect(),
-                failure: CachePadded::new(FailureSlot {
-                    state: AtomicU8::new(ERROR_EMPTY),
-                    clid: AtomicU64::new(u64::MAX),
-                    error: UnsafeCell::new(None),
-                }),
+                failure_point: CachePadded::new(AtomicU64::new(u64::MAX)),
+                failure: Mutex::new(None),
             }
         }
 
@@ -417,7 +404,9 @@ mod lanes {
             self.wake_all_workers();
         }
 
+        /// Makes the workers leave. They skip the stages they have not started.
         pub fn request_shutdown(&self) {
+            self.failure_point.store(0, Ordering::Release);
             self.shutdown.store(true, Ordering::Release);
             self.wake_dispatcher();
             self.wake_all_workers();
@@ -468,23 +457,23 @@ mod lanes {
             }
         }
 
+        /// The CopperList from which on stages are skipped and nothing commits: the lowest
+        /// failed one, `u64::MAX` when none failed, or 0 after the shutdown.
+        #[inline]
+        pub fn failure_point(&self) -> u64 {
+            self.failure_point.load(Ordering::Acquire)
+        }
+
+        /// Reports the failure of `clid` and stops admission. The error of the lowest failed
+        /// CopperList is kept, and the first one of several for the same CopperList.
         pub fn publish_error(&self, clid: u64, error: CuError) {
-            if self
-                .failure
-                .state
-                .compare_exchange(
-                    ERROR_EMPTY,
-                    ERROR_WRITING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
             {
-                // SAFETY: this worker exclusively claimed the error cell above.
-                unsafe { *self.failure.error.get() = Some(error) };
-                self.failure.clid.store(clid, Ordering::Relaxed);
-                self.failure.state.store(ERROR_READY, Ordering::Release);
+                let mut failure = lock(&self.failure);
+                if failure.as_ref().is_none_or(|(failed, _)| clid < *failed) {
+                    *failure = Some((clid, error));
+                }
             }
+            self.failure_point.fetch_min(clid, Ordering::AcqRel);
             self.stop_admitting();
             self.wake_dispatcher();
         }
@@ -499,18 +488,9 @@ mod lanes {
             }
         }
 
+        /// Takes the error of the lowest failed CopperList. Final once the workers are joined.
         pub fn take_failure(&self) -> Option<(u64, CuError)> {
-            if self.failure.state.load(Ordering::Acquire) != ERROR_READY {
-                return None;
-            }
-            let clid = self.failure.clid.load(Ordering::Acquire);
-            // SAFETY: ERROR_READY publishes the value, and only the dispatcher
-            // calls this method.
-            let error = unsafe { &mut *self.failure.error.get() }
-                .take()
-                .expect("lane error state without an error");
-            self.failure.state.store(ERROR_TAKEN, Ordering::Release);
-            Some((clid, error))
+            lock(&self.failure).take()
         }
 
         pub fn abort(&self, clid: u64) {
@@ -755,10 +735,56 @@ mod tests {
         lanes.publish_error(7, CuError::from("worker failed"));
 
         assert!(!lanes.is_shut_down());
+        assert_eq!(lanes.failure_point(), 7);
         assert!(lanes.wait_admitted(4).is_none());
         let (clid, error) = lanes.take_failure().expect("published failure");
         assert_eq!(clid, 7);
         assert!(error.to_string().contains("worker failed"));
+    }
+
+    #[cfg(all(feature = "std", feature = "parallel-rt"))]
+    #[test]
+    fn lowest_failed_copperlist_wins_in_any_order() {
+        use cu29_traits::CuError;
+
+        for order in [
+            [5, 6, 7],
+            [5, 7, 6],
+            [6, 5, 7],
+            [6, 7, 5],
+            [7, 5, 6],
+            [7, 6, 5],
+        ] {
+            let lanes = LaneExecutor::new(4, 4, 1, 0);
+            assert_eq!(lanes.failure_point(), u64::MAX);
+            for (published, clid) in order.into_iter().enumerate() {
+                lanes.publish_error(clid, CuError::from(format!("error of {clid}")));
+                let lowest = order[..=published].iter().min();
+                assert_eq!(Some(&lanes.failure_point()), lowest);
+            }
+            lanes.publish_error(5, CuError::from("later error"));
+            let (clid, error) = lanes.take_failure().expect("published failure");
+            assert_eq!(clid, 5);
+            assert!(error.to_string().contains("error of 5"));
+            assert!(lanes.take_failure().is_none());
+        }
+    }
+
+    #[cfg(all(feature = "std", feature = "parallel-rt"))]
+    #[test]
+    fn shutdown_lowers_the_failure_point_and_keeps_the_error() {
+        use cu29_traits::CuError;
+
+        let lanes = LaneExecutor::new(4, 4, 1, 0);
+        lanes.publish_error(6, CuError::from("before the shutdown"));
+        lanes.request_shutdown();
+        assert!(lanes.is_shut_down());
+        assert_eq!(lanes.failure_point(), 0);
+        lanes.publish_error(7, CuError::from("after the shutdown"));
+        assert_eq!(lanes.failure_point(), 0);
+        let (clid, error) = lanes.take_failure().expect("published failure");
+        assert_eq!(clid, 6);
+        assert!(error.to_string().contains("before the shutdown"));
     }
 
     #[cfg(not(all(feature = "std", feature = "parallel-rt")))]

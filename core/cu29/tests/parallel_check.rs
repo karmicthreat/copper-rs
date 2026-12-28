@@ -3,10 +3,10 @@
 
 use cu29::config::read_configuration;
 use cu29::parallel_rt::check::{
-    Capacity, CheckOptions, CheckReport, Faults, Preset, RateLimit, ViolationKind, Window,
-    assert_app, assert_app_preset, check_app, check_compiled_schedule, check_schedule,
+    Capacity, CheckOptions, CheckReport, Preset, RateLimit, ViolationKind, Window, assert_app,
+    assert_app_preset, check_app, check_compiled_schedule, check_schedule,
 };
-use cu29::parallel_rt::{ParallelApp, ParallelSchedule};
+use cu29::parallel_rt::{ParallelApp, ParallelSchedule, WorkerCompletion};
 use cu29::planner::{DistributedSchedule, assemble_runtime_plan_for_mission};
 use cu29::prelude::*;
 use explicit::Explicit;
@@ -116,19 +116,15 @@ fn named_mission_passes_extensive() {
     println!("{}", assert_app_preset::<Threaded>(Preset::Extensive));
 }
 
-/// The known hang of [`finds_the_hang_of_the_explicit_schedule`]. When it is fixed this and
-/// the next test fail: remove their `should_panic`.
 #[test]
-#[should_panic(expected = "Deadlock: No thread can run")]
-fn explicit_schedule_fails_quick() {
-    assert_app_preset::<Explicit>(Preset::Quick);
+fn explicit_schedule_passes_quick() {
+    println!("{}", assert_app_preset::<Explicit>(Preset::Quick));
 }
 
 #[test]
 #[ignore = "extensive search: run `just parallel-check-extensive`"]
-#[should_panic(expected = "Deadlock: No thread can run")]
-fn explicit_schedule_fails_extensive() {
-    assert_app_preset::<Explicit>(Preset::Extensive);
+fn explicit_schedule_passes_extensive() {
+    println!("{}", assert_app_preset::<Explicit>(Preset::Extensive));
 }
 
 fn with_failures(failures: u32) -> CheckOptions {
@@ -138,50 +134,38 @@ fn with_failures(failures: u32) -> CheckOptions {
     }
 }
 
-/// Two failed stages can still hang the runtime, see `parallel_shuttle.rs`.
 #[test]
-fn pipeline_survives_one_failure() {
-    let report = assert_app::<Healthy>(&with_failures(1));
+fn pipeline_survives_two_failures() {
+    let report = assert_app::<Healthy>(&with_failures(2));
     println!("{report}");
     assert_eq!(report.options.rate_limit, RateLimit::Off);
     assert!(!report.async_output, "task logging is off");
 }
 
+/// The source can fail on CopperList 1, before the same worker runs the sink on
+/// CopperList 0.
 #[test]
-fn explicit_schedule_is_healthy_without_stage_failures() {
-    let options = CheckOptions {
-        faults: Faults {
-            stage: false,
-            ..Faults::default()
-        },
-        ..with_failures(1)
+fn explicit_schedule_survives_two_failures() {
+    println!("{}", assert_app::<Explicit>(&with_failures(2)));
+}
+
+/// The healthy application with a constant that lets it commit unfinished work.
+struct Broken;
+
+impl ParallelApp for Broken {
+    const PARALLEL_SCHEDULE: Option<&'static ParallelSchedule> = match Healthy::PARALLEL_SCHEDULE {
+        Some(schedule) => Some(&ParallelSchedule {
+            completion: &[&[]],
+            ..*schedule
+        }),
+        None => None,
     };
-    println!("{}", assert_app::<Explicit>(&options));
-}
-
-/// The source fails on CopperList 1, before the same worker runs the sink on
-/// CopperList 0. When the hang is fixed this fails: use `assert_app` then.
-#[test]
-fn finds_the_hang_of_the_explicit_schedule() -> CuResult<()> {
-    let report = check_app::<Explicit>(&with_failures(1))?;
-    println!("{report}");
-    let violation = report.violation.expect("the known hang");
-    assert_eq!(violation.kind, ViolationKind::Deadlock);
-    assert_eq!(violation.threads[1].1, "exited after error on CopperList 1");
-    assert!(
-        violation
-            .trace
-            .iter()
-            .any(|line| line.contains("stage source on CopperList 1 -> Error")),
-        "traces name the stages"
-    );
-    Ok(())
 }
 
 #[test]
-#[should_panic(expected = "Deadlock: No thread can run")]
+#[should_panic(expected = "CommitSafety: CopperList 0 has unfinished steps")]
 fn assert_app_reports_the_violation() {
-    assert_app::<Explicit>(&with_failures(1));
+    assert_app::<Broken>(&with_failures(1));
 }
 
 #[test]
@@ -242,14 +226,33 @@ fn serial_mission_has_no_parallel_schedule() {
 /// The demands on a run do not follow from the tables that the threads run from.
 #[test]
 fn broken_constant_is_found() -> CuResult<()> {
-    let schedule = Healthy::PARALLEL_SCHEDULE.expect("a parallel schedule");
-    let broken = ParallelSchedule {
-        completion: &[&[]],
-        ..*schedule
-    };
-    let report = check_compiled_schedule(&broken, &with_failures(0))?;
+    let report = check_app::<Broken>(&with_failures(0))?;
     let violation = report.violation.expect("a commit of unfinished work");
     assert_eq!(violation.kind, ViolationKind::CommitSafety);
+    Ok(())
+}
+
+#[test]
+fn traces_name_the_stages() -> CuResult<()> {
+    let schedule = Healthy::PARALLEL_SCHEDULE.expect("a parallel schedule");
+    // The dispatcher waits for progress that no worker publishes.
+    let broken = ParallelSchedule {
+        completion: &[&[WorkerCompletion {
+            worker: 0,
+            worker_length: 1,
+            progress: u64::MAX / 2,
+        }]],
+        ..*schedule
+    };
+    let violation = check_compiled_schedule(&broken, &with_failures(0))?
+        .violation
+        .expect("a hang");
+    assert_eq!(violation.kind, ViolationKind::Deadlock);
+    let stage = "stage source on CopperList 0 -> Continue";
+    assert!(
+        violation.trace.iter().any(|line| line.contains(stage)),
+        "{violation}"
+    );
     Ok(())
 }
 

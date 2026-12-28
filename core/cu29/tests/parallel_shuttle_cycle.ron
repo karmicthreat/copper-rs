@@ -1,0 +1,46 @@
+(
+    runtime: (
+        planner: (
+            kind: ExplicitSchedule,
+            config: {
+                "plan": (
+                    missions: {
+                        "default": (
+                            copperlists_per_cycle: 3,
+                            max_in_flight: 3,
+                            steps: [
+                                (key: "mission:default|task:source|phase:whole", copperlist: 0),
+                                (key: "mission:default|task:filter|phase:whole", copperlist: 0),
+                                (key: "mission:default|task:sink|phase:whole", copperlist: 0),
+                                (key: "mission:default|task:source|phase:whole", copperlist: 1),
+                                (key: "mission:default|task:filter|phase:whole", copperlist: 1),
+                                (key: "mission:default|task:sink|phase:whole", copperlist: 1),
+                                (key: "mission:default|task:source|phase:whole", copperlist: 2),
+                                (key: "mission:default|task:filter|phase:whole", copperlist: 2),
+                                (key: "mission:default|task:sink|phase:whole", copperlist: 2),
+                            ],
+                            // "ends" runs all sources before the sink of the oldest CopperList.
+                            workers: [
+                                (id: "ends", placement: (kind: "thread"), steps: [0, 3, 6, 2, 5, 8]),
+                                (id: "middle", placement: (kind: "thread"), steps: [1, 4, 7]),
+                            ],
+                            dependencies: [
+                                (from: 0, to: 1, cycle_lag: 0), (from: 1, to: 2, cycle_lag: 0),
+                                (from: 3, to: 4, cycle_lag: 0), (from: 4, to: 5, cycle_lag: 0),
+                                (from: 6, to: 7, cycle_lag: 0), (from: 7, to: 8, cycle_lag: 0),
+                            ],
+                        ),
+                    },
+                ),
+            },
+        ),
+    ),
+    logging: (enable_task_logging: false, enable_keyframe_logging: false),
+    monitors: [(type: "ShutdownOnError")],
+    tasks: [
+        (id: "source", type: "Source"),
+        (id: "filter", type: "Filter", config: {"fail_on": 1}),
+        (id: "sink", type: "Sink"),
+    ],
+    cnx: [(src: "source", dst: "filter", msg: "u32"), (src: "filter", dst: "sink", msg: "u32")],
+)

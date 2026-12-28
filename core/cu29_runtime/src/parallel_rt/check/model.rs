@@ -67,14 +67,21 @@ pub(super) struct Shared {
     failures_left: u32,
     aborts_left: u32,
 
-    /// Steps that each worker finished, whether or not it published them.
+    /// Steps that each worker dealt with, whether or not it ran their stage or published
+    /// them.
     steps_done: Vec<u64>,
+    /// The lowest CopperList with a stage that failed or did not run, other than after an
+    /// abort.
+    oldest_gap: Option<u64>,
     /// The next CopperList to commit.
     next_commit: u64,
-    /// The oldest CopperList that a worker reported as failed.
+    /// The lowest CopperList that a worker reported as failed.
     oldest_failure: Option<u64>,
-    /// A stage or an effect failed, or the checkpoint was wrong.
-    faulted: bool,
+    /// The dispatcher stopped admission or left its loop.
+    admission_closed: bool,
+    stage_faulted: bool,
+    /// An effect of the dispatcher failed, or the checkpoint was wrong.
+    dispatcher_faulted: bool,
     /// A worker could not start.
     startup_faulted: bool,
     /// Per lane slot: a stage asked to abort its CopperList.
@@ -102,7 +109,8 @@ pub(super) struct DispatcherLocal {
     parked: DispatcherPark,
     deadline: Deadline,
     checkpoint: u64,
-    fatal_error: bool,
+    /// A read of the failure point showed a failure.
+    failure_seen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,7 +121,8 @@ pub(super) enum Dispatcher {
         answers: Vec<Answer>,
         local: DispatcherLocal,
     },
-    /// Out of its loop, before `request_shutdown`.
+    /// Out of its loop, before `request_shutdown`. `error` tells whether the dispatcher
+    /// itself failed.
     Leaving {
         error: bool,
     },
@@ -218,9 +227,12 @@ impl Setup<'_> {
             failures_left: self.options.failures,
             aborts_left: self.options.aborts,
             steps_done: vec![0; workers],
+            oldest_gap: None,
             next_commit: self.first_clid(),
             oldest_failure: None,
-            faulted: false,
+            admission_closed: false,
+            stage_faulted: false,
+            dispatcher_faulted: false,
             startup_faulted: false,
             aborts_asked: vec![false; tables.max_in_flight],
         }
@@ -238,7 +250,7 @@ impl Setup<'_> {
                 parked: DispatcherPark::No,
                 deadline,
                 checkpoint: self.first_clid(),
-                fatal_error: false,
+                failure_seen: false,
             },
         }
     }
@@ -281,13 +293,13 @@ impl Setup<'_> {
         Rc::clone(&self.tables.stage_labels[self.tables.stages[worker][step]])
     }
 
-    /// Whether `worker` finished its step at `position` of `cycle`.
+    /// Whether `worker` dealt with its step at `position` of `cycle`.
     fn step_done(&self, shared: &Shared, worker: usize, cycle: u64, position: u64) -> bool {
         let steps = self.tables.steps[worker].len() as u64;
         shared.steps_done[worker] > cycle * steps + position
     }
 
-    /// Whether every step of `clid` ran or was skipped, going by what the workers did
+    /// Whether the workers dealt with every step of `clid`, going by what the workers did
     /// instead of what they published.
     fn is_complete(&self, shared: &Shared, clid: u64) -> bool {
         let per_cycle = u64::from(self.tables.copperlists_per_cycle);
@@ -308,7 +320,7 @@ impl Shared {
         let fails = enabled && self.failures_left > 0 && choices.choose(2) == 1;
         if fails {
             self.failures_left -= 1;
-            self.faulted = true;
+            self.dispatcher_faulted = true;
         }
         fails
     }
@@ -322,8 +334,21 @@ impl Shared {
     }
 
     fn report_failure(&mut self, clid: u64) {
-        self.oldest_failure = Some(self.oldest_failure.map_or(clid, |oldest| oldest.min(clid)));
+        self.oldest_failure = lowest(self.oldest_failure, clid);
     }
+
+    /// Records that `worker` dealt with its next step, which is on `clid`. `covered` tells
+    /// that the stage ran without an error or was skipped after an abort.
+    fn finish_step(&mut self, worker: usize, clid: u64, covered: bool) {
+        self.steps_done[worker] += 1;
+        if !covered {
+            self.oldest_gap = lowest(self.oldest_gap, clid);
+        }
+    }
+}
+
+fn lowest(oldest: Option<u64>, clid: u64) -> Option<u64> {
+    Some(oldest.map_or(clid, |oldest| oldest.min(clid)))
 }
 
 /// The generated `ParallelDispatchEnv` on the model.
@@ -391,21 +416,24 @@ impl DispatchEnv for DispatchModel<'_> {
         effect_result(reply)
     }
 
-    fn take_failure(&mut self) -> Option<u64> {
-        self.replay
-            .call(Call::TakeFailure, Scope::Shared, None, || {
-                let failure = self.shared.lanes.take_failure();
-                self.local.fatal_error |= failure.is_some();
-                Effect::Done(failure)
-            })
-    }
-
     fn completion_ready(&mut self, clid: u64) -> bool {
         let ready = self.setup.completion_ready(&self.shared.lanes, clid);
         let scope = self.setup.scope(ready);
         self.replay
             .call(Call::CompletionReady(clid), scope, false, || {
                 Effect::Done(ready)
+            })
+    }
+
+    fn failure_point(&mut self) -> Option<u64> {
+        let lanes = &self.shared.lanes;
+        let local = &mut self.local;
+        self.replay
+            .call(Call::FailurePoint, Scope::Shared, None, || {
+                let clid = lanes.failure_point();
+                let failure = (clid != u64::MAX).then_some(clid);
+                local.failure_seen |= failure.is_some();
+                Effect::Done(failure)
             })
     }
 
@@ -416,9 +444,7 @@ impl DispatchEnv for DispatchModel<'_> {
                 if self.shared.effect_fails(self.choices, can_fail) {
                     self.local.checkpoint = u64::MAX;
                 }
-                let in_sync = self.local.checkpoint == clid;
-                self.local.fatal_error |= !in_sync;
-                Effect::Done(in_sync)
+                Effect::Done(self.local.checkpoint == clid)
             })
     }
 
@@ -433,6 +459,13 @@ impl DispatchEnv for DispatchModel<'_> {
                 Some(format!("CopperList {expected} is next to commit"))
             } else if !setup.is_complete(shared, clid) {
                 Some(format!("CopperList {clid} has unfinished steps"))
+            } else if shared.oldest_gap.is_some_and(|gap| gap <= clid) {
+                Some(match shared.oldest_failure {
+                    Some(failed) if failed <= clid => {
+                        format!("CopperList {clid} commits after CopperList {failed} failed")
+                    }
+                    _ => format!("A stage of CopperList {clid} did not run"),
+                })
             } else if outcome.is_none() {
                 Some(format!("The lane slot of CopperList {clid} was reused"))
             } else {
@@ -495,6 +528,7 @@ impl DispatchEnv for DispatchModel<'_> {
         self.replay
             .call(Call::StopAdmitting, Scope::Shared, (), || {
                 self.shared.lanes.stop_admitting();
+                self.shared.admission_closed = true;
                 Effect::Done(())
             });
     }
@@ -535,9 +569,13 @@ impl DispatchEnv for DispatchModel<'_> {
                     Some(format!(
                         "Launch of CopperList {clid} after the stop request"
                     ))
-                } else if self.local.fatal_error {
+                } else if shared.admission_closed {
                     Some(format!(
-                        "Launch of CopperList {clid} after the dispatcher took a failure"
+                        "Launch of CopperList {clid} after the dispatcher stopped admission"
+                    ))
+                } else if self.local.failure_seen {
+                    Some(format!(
+                        "Launch of CopperList {clid} after the dispatcher saw a failure"
                     ))
                 } else if self.local.deadline == Deadline::Ahead {
                     Some(format!(
@@ -692,6 +730,7 @@ pub(super) fn dispatcher_step<L: ScheduleLogic>(
         Dispatcher::Leaving { error } => {
             let mut shared = shared.clone();
             shared.lanes.request_shutdown();
+            shared.admission_closed = true;
             Ok(Transition::to(
                 Dispatcher::Joining { error: *error },
                 shared,
@@ -702,37 +741,45 @@ pub(super) fn dispatcher_step<L: ScheduleLogic>(
             if shared.exited_workers < setup.tables.steps.len() || !shared.output_queue.is_empty() {
                 return Ok(Transition::blocked(Call::JoinWorkers));
             }
+            let mut shared = shared.clone();
+            let failure = shared.lanes.take_failure();
             let launched = shared.lanes.next_admission() != setup.first_clid();
-            let reported_failure = shared.faulted
+            let worker_faulted = shared.stage_faulted || shared.startup_faulted;
+            let has_to_report = shared.stage_faulted
+                || shared.dispatcher_faulted
                 || (shared.startup_faulted
                     && (launched || setup.options.require_idle_startup_error));
-            let detail = if *error && !shared.faulted && !shared.startup_faulted {
-                Some("The run ends with an error, but nothing failed")
-            } else if !*error && reported_failure {
-                Some("The run ends without an error after a failure")
+            let made_up =
+                (*error && !shared.dispatcher_faulted) || (failure.is_some() && !worker_faulted);
+            let detail = if made_up {
+                Some("The run ends with an error, but nothing failed".into())
+            } else if !*error && failure.is_none() && has_to_report {
+                Some("The run ends without an error after a failure".into())
+            } else if failure.is_some() && failure != shared.oldest_failure {
+                Some(format!(
+                    "The run keeps the error of CopperList {failure:?}, but the lowest failed one \
+                     is {:?}",
+                    shared.oldest_failure
+                ))
             } else {
                 None
             };
             if let Some(detail) = detail {
                 return Ok(Transition {
-                    next: None,
                     finding: Some(Finding {
                         kind: ViolationKind::RunResult,
-                        detail: detail.into(),
+                        detail,
                     }),
                     log: line("joined the workers"),
                     ..Transition::none()
                 });
             }
-            Ok(Transition::to(
-                Dispatcher::Exited,
-                shared.clone(),
-                line(if *error {
-                    "joined the workers, the run ends with an error"
-                } else {
-                    "joined the workers, the run ends"
-                }),
-            ))
+            let result = match failure {
+                _ if *error => "joined the workers, the run ends with the dispatcher's error",
+                Some(_) => "joined the workers, the run ends with a worker's error",
+                None => "joined the workers, the run ends",
+            };
+            Ok(Transition::to(Dispatcher::Exited, shared, line(result)))
         }
         Dispatcher::Exited => Ok(Transition::none()),
     }
@@ -825,7 +872,7 @@ fn dispatcher_pass<L: ScheduleLogic>(
                         None
                     } else {
                         Some(Dispatcher::Leaving {
-                            error: local.fatal_error,
+                            error: local.checkpoint == u64::MAX,
                         })
                     }
                 }
@@ -877,6 +924,11 @@ struct WorkerState<'a> {
     pure: bool,
     /// The CopperList that the step was told is not aborted.
     not_aborted: Option<u64>,
+    /// After its last wait the step was told that its CopperList is before the failure
+    /// point.
+    before_failure: bool,
+    /// The stage of the step ended without an error, or an abort made the step skip it.
+    covered: bool,
 }
 
 /// `LaneExecutor` as one worker sees it. Every call touches shared state.
@@ -889,6 +941,11 @@ struct WorkerModel<'a> {
 }
 
 impl WorkerModel<'_> {
+    /// The CopperList of the step.
+    fn clid(&self) -> u64 {
+        self.setup.clid_of(self.worker, self.step, self.cycle)
+    }
+
     /// A call with an effect on other threads.
     fn call<R: Reply>(&self, call: Call, poison: R, act: impl FnOnce(&mut Shared) -> R) -> R {
         let state = &mut *self.state.borrow_mut();
@@ -913,6 +970,7 @@ impl WorkerModel<'_> {
         wait: impl FnOnce(&LaneModel) -> Wait<R>,
     ) -> R {
         let state = &mut *self.state.borrow_mut();
+        state.before_failure = false;
         let lanes = &mut state.shared.lanes;
         let parked = &mut state.parked;
         let pure = &mut state.pure;
@@ -966,6 +1024,16 @@ impl WorkerModel<'_> {
                     ),
                 );
             }
+            if !state.before_failure {
+                return violated(
+                    finding,
+                    ViolationKind::FailureHandling,
+                    format!(
+                        "Stage {stage} runs without an answer after its waits that CopperList \
+                         {clid} is before the failure point"
+                    ),
+                );
+            }
             let missing = setup.tables.precedences[self.worker][self.step]
                 .iter()
                 .find(|precedence| {
@@ -1009,14 +1077,13 @@ impl WorkerModel<'_> {
                 }
                 StageOutcome::Error => {
                     shared.failures_left -= 1;
-                    shared.faulted = true;
+                    shared.stage_faulted = true;
                 }
-            }
-            if outcome != StageOutcome::Error {
-                shared.steps_done[self.worker] += 1;
             }
             Effect::Done(outcome)
         });
+        // A replayed step gets the recorded outcome, so this holds in later transitions.
+        state.covered = outcome != StageOutcome::Error;
         match outcome {
             StageOutcome::Continue => Ok(ProcessStepOutcome::Continue),
             StageOutcome::AbortCopperList => Ok(ProcessStepOutcome::AbortCopperList),
@@ -1028,7 +1095,7 @@ impl WorkerModel<'_> {
 impl WorkerLanes for WorkerModel<'_> {
     fn wait_admitted(&self, clid: u64) -> Option<*mut u8> {
         // Until this step is done, no other CopperList can take the lane slot.
-        let own = clid == self.setup.clid_of(self.worker, self.step, self.cycle);
+        let own = clid == self.clid();
         self.wait(
             Call::WaitAdmitted(clid),
             None,
@@ -1047,13 +1114,35 @@ impl WorkerLanes for WorkerModel<'_> {
         )
     }
 
-    fn is_shut_down(&self) -> bool {
+    /// Reduced to whether something of the step's cycle was launched.
+    fn next_admission(&self) -> u64 {
+        let cycle_clid = self.clid()
+            - self
+                .setup
+                .worker_step(self.worker, self.step)
+                .copperlist_offset;
         let state = &mut *self.state.borrow_mut();
-        let shut_down = state.shared.lanes.is_shut_down();
-        let scope = self.setup.scope(shut_down);
-        state
+        let shared = &state.shared;
+        let launched = shared.lanes.next_admission() > cycle_clid;
+        let scope = self.setup.scope(launched || shared.admission_closed);
+        let call = Call::AdmittedPast(cycle_clid);
+        let launched = state
             .replay
-            .call(Call::IsShutDown, scope, true, || Effect::Done(shut_down))
+            .call(call, scope, false, || Effect::Done(launched));
+        cycle_clid + u64::from(launched)
+    }
+
+    /// Reduced to whether the step's CopperList is before the failure point.
+    fn failure_point(&self) -> u64 {
+        let clid = self.clid();
+        let state = &mut *self.state.borrow_mut();
+        let before = clid < state.shared.lanes.failure_point();
+        let scope = self.setup.scope(!before);
+        let call = Call::FailurePointPast(clid);
+        state.before_failure = state
+            .replay
+            .call(call, scope, false, || Effect::Done(before));
+        if state.before_failure { u64::MAX } else { 0 }
     }
 
     fn is_aborted(&self, clid: u64) -> bool {
@@ -1061,15 +1150,12 @@ impl WorkerLanes for WorkerModel<'_> {
         let aborted = state.shared.lanes.is_aborted(clid);
         let never_aborts = self.setup.options.aborts == 0;
         let scope = self.setup.scope(never_aborts && !aborted);
-        let answer = state.replay.call(Call::IsAborted(clid), scope, true, || {
-            if aborted {
-                // The step skips its stage.
-                state.shared.steps_done[self.worker] += 1;
-                state.pure = false;
-            }
-            Effect::Done(aborted)
-        });
+        let call = Call::IsAborted(clid);
+        let answer = state
+            .replay
+            .call(call, scope, true, || Effect::Done(aborted));
         // A replayed step gets the recorded answer, so this holds in later transitions.
+        state.covered = answer;
         if !answer {
             state.not_aborted = Some(clid);
         }
@@ -1159,6 +1245,8 @@ fn run_from<L: ScheduleLogic>(
             finding: None,
             pure: !acted,
             not_aborted: None,
+            before_failure: false,
+            covered: false,
         }),
     };
     let pass = L::run_step(
@@ -1174,6 +1262,7 @@ fn run_from<L: ScheduleLogic>(
         parked,
         failed,
         finding,
+        covered,
         ..
     } = env.state.into_inner();
     if replay.diverged() {
@@ -1192,6 +1281,7 @@ fn run_from<L: ScheduleLogic>(
         }),
         None => Some(match pass {
             WorkerPass::Continue => {
+                shared.finish_step(worker, setup.clid_of(worker, step, cycle), covered);
                 let wraps = step + 1 == setup.tables.steps[worker].len();
                 Worker::Running {
                     cycle: cycle + u64::from(wraps),

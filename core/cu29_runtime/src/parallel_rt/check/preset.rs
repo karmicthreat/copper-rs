@@ -91,7 +91,8 @@ fn extensive_searches(
         copperlists,
         failures: 1,
         aborts: 1,
-        rate_limit: RateLimit::Both,
+        // The rate mode of the build. Both modes together double a search.
+        rate_limit: RateLimit::Configured,
         window: Window::Scaled(window),
         max_states: EXTENSIVE_MAX_STATES,
         require_complete: false,
@@ -117,6 +118,14 @@ fn extensive_searches(
     [
         ("one failure and one abort", narrow.clone()),
         (
+            "two failures",
+            CheckOptions {
+                failures: 2,
+                aborts: 0,
+                ..narrow.clone()
+            },
+        ),
+        (
             wide_names[0],
             CheckOptions {
                 window: wide,
@@ -137,7 +146,6 @@ fn extensive_searches(
             CheckOptions {
                 copperlists: copperlists + 2,
                 aborts: 0,
-                rate_limit: RateLimit::Configured,
                 ..narrow.clone()
             },
         ),
@@ -147,7 +155,6 @@ fn extensive_searches(
                 copperlists: built as u64 + 1,
                 failures: 0,
                 aborts: 0,
-                rate_limit: RateLimit::Configured,
                 window: Window::AsBuilt,
                 ..narrow
             },

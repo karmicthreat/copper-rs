@@ -5,13 +5,12 @@
 //! model time, so a timed park never times out.
 #![cfg(all(cu_shuttle, feature = "parallel-rt"))]
 
+use cu29::app::CuRunExit;
 use cu29::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // Building the app calibrates its clock, which sleeps about 45 ms per iteration.
-const HEALTHY_ITERATIONS: usize = 200;
-/// A search stops at the first hang.
-const HANG_ITERATIONS: usize = 1_000;
+const ITERATIONS: usize = 200;
 const PCT_DEPTH: usize = 3;
 const COPPERLISTS: u64 = 4;
 
@@ -33,7 +32,10 @@ impl FailOn {
 
     fn check(&self, ctx: &CuContext) -> CuResult<()> {
         if self.0 == Some(ctx.cl_id()) {
-            return Err(CuError::from("injected failure"));
+            return Err(CuError::from(format!(
+                "injected on CopperList {}",
+                ctx.cl_id()
+            )));
         }
         Ok(())
     }
@@ -53,6 +55,32 @@ impl CuSrcTask for Source {
     fn process(&mut self, ctx: &CuContext, output: &mut Self::Output<'_>) -> CuResult<()> {
         self.0.check(ctx)?;
         output.set_payload(ctx.cl_id() as u32);
+        Ok(())
+    }
+}
+
+#[derive(Reflect)]
+struct Filter(FailOn);
+impl Freezable for Filter {}
+impl CuTask for Filter {
+    type Resources<'r> = ();
+    type Input<'m> = input_msg!(u32);
+    type Output<'m> = output_msg!(u32);
+
+    fn new(config: Option<&ComponentConfig>, _: ()) -> CuResult<Self> {
+        FailOn::from_config(config).map(Self)
+    }
+
+    fn process(
+        &mut self,
+        ctx: &CuContext,
+        input: &Self::Input<'_>,
+        output: &mut Self::Output<'_>,
+    ) -> CuResult<()> {
+        self.0.check(ctx)?;
+        if let Some(value) = input.payload() {
+            output.set_payload(*value);
+        }
         Ok(())
     }
 }
@@ -108,17 +136,23 @@ impl CuMonitor for ShutdownOnError {
     }
 }
 
+/// Checks that `result` is the error of the lowest failed CopperList, `clid`.
+fn assert_failed_on(clid: u64, result: CuResult<CuRunExit>) {
+    let error = result.expect_err("a task failure ends the run").to_string();
+    let expected = format!("injected on CopperList {clid}");
+    assert!(error.contains(&expected), "{expected}: {error}");
+}
+
 mod pipeline {
     use super::*;
 
     #[copper_runtime(config = "tests/parallel_shuttle_pipeline.ron")]
     struct App {}
 
-    /// The source fails on CopperList 1 and the sink on CopperList 0.
+    /// The source fails on CopperList 1 and the sink on CopperList 0, in any order.
     pub(super) fn run_until_failure() {
         let mut app = App::builder().build().unwrap().start().unwrap();
-        app.run_until(|| false)
-            .expect_err("a task failure ends the run");
+        assert_failed_on(0, app.run_until(|| false));
     }
 }
 
@@ -132,8 +166,21 @@ mod explicit {
     /// CopperList 0.
     pub(super) fn run_until_failure() {
         let mut app = App::builder().build().unwrap().start().unwrap();
-        app.run_until(|| false)
-            .expect_err("a task failure ends the run");
+        assert_failed_on(1, app.run_until(|| false));
+    }
+}
+
+mod cycle {
+    use super::*;
+
+    #[copper_runtime(config = "tests/parallel_shuttle_cycle.ron")]
+    struct App {}
+
+    /// The filter fails on CopperList 1. If that stops admission before CopperList 2, the
+    /// other worker still owes the sink on CopperList 0.
+    pub(super) fn run_until_failure() {
+        let mut app = App::builder().build().unwrap().start().unwrap();
+        assert_failed_on(1, app.run_until(|| false));
     }
 }
 
@@ -153,33 +200,30 @@ mod healthy {
     }
 }
 
-// The `known_hang` tests pass while the runtime still has the hang. When it is
-// fixed they fail: remove `should_panic` and keep the checks.
-//
-// The main thread runs the dispatcher. It is the only blocked task because the
-// workers have already exited.
+// These runs hung when a step that an older CopperList needs never ran after the failure.
+// Shuttle reports a hang as a deadlock.
 
 #[test]
-#[should_panic(expected = "deadlock! blocked tasks: [main-thread (task main-thread(0))]")]
-fn known_hang_two_failed_workers_random() {
-    shuttle::check_random(pipeline::run_until_failure, HANG_ITERATIONS);
+fn two_failed_workers_end_the_run() {
+    shuttle::check_random(pipeline::run_until_failure, ITERATIONS);
+    shuttle::check_pct(pipeline::run_until_failure, ITERATIONS, PCT_DEPTH);
 }
 
 #[test]
-#[should_panic(expected = "deadlock! blocked tasks: [main-thread (task main-thread(0))]")]
-fn known_hang_two_failed_workers_pct() {
-    shuttle::check_pct(pipeline::run_until_failure, HANG_ITERATIONS, PCT_DEPTH);
+fn failed_worker_finishes_older_copperlist() {
+    shuttle::check_random(explicit::run_until_failure, ITERATIONS);
+    shuttle::check_pct(explicit::run_until_failure, ITERATIONS, PCT_DEPTH);
 }
 
 #[test]
-#[should_panic(expected = "deadlock! blocked tasks: [main-thread (task main-thread(0))]")]
-fn known_hang_failed_worker_owns_older_copperlist() {
-    shuttle::check_random(explicit::run_until_failure, HANG_ITERATIONS);
+fn healthy_worker_finishes_older_copperlist() {
+    shuttle::check_random(cycle::run_until_failure, ITERATIONS);
+    shuttle::check_pct(cycle::run_until_failure, ITERATIONS, PCT_DEPTH);
 }
 
 // One test: both schedulers share the counter of the sink.
 #[test]
 fn healthy_run_completes() {
-    shuttle::check_random(healthy::run_to_completion, HEALTHY_ITERATIONS);
-    shuttle::check_pct(healthy::run_to_completion, HEALTHY_ITERATIONS, PCT_DEPTH);
+    shuttle::check_random(healthy::run_to_completion, ITERATIONS);
+    shuttle::check_pct(healthy::run_to_completion, ITERATIONS, PCT_DEPTH);
 }

@@ -43,7 +43,7 @@ pub(crate) mod lanes {
     #[cfg(not(cu_shuttle))]
     pub(crate) use core::hint::spin_loop;
     #[cfg(not(cu_shuttle))]
-    pub(crate) use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize};
+    pub(crate) use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
     #[cfg(not(cu_shuttle))]
     pub(crate) use std::sync::OnceLock;
     #[cfg(not(cu_shuttle))]
@@ -52,9 +52,7 @@ pub(crate) mod lanes {
     #[cfg(cu_shuttle)]
     pub(crate) use shuttle::hint::spin_loop;
     #[cfg(cu_shuttle)]
-    pub(crate) use shuttle::sync::atomic::{
-        AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize,
-    };
+    pub(crate) use shuttle::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
     #[cfg(cu_shuttle)]
     pub use shuttle::thread;
 

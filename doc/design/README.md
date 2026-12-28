@@ -14,6 +14,7 @@ remaining work is labeled separately from implemented behavior.
 | [Self-describing logs](self-describing-logs.md) | Native wire recipes, startup catalog, offline decoding, feature boundaries |
 | [Clock synchronization](clock-sync.md) | Raw/execution timelines, reference discipline, uncertainty, replay |
 | [Profile-Guided Scheduling](profile-guided-scheduling.md) | Recorded profiles, offline search, compile-time plans, measured selection |
+| [Parallel failures](parallel-failures.md) | What commits after a failed stage, which error returns, how workers and dispatcher leave |
 | [Future CopperLists](future-copperlists.md) | Proposed slot reservation and per-connection delivery offsets |
 | [Isaac Sim](isaac-sim.md) | Simulation stepping, shared-buffer ownership, task overrides, replay gaps |
 | [V1 API contract](v1-api-surface.md) | Stability labels, supported application APIs, experimental and internal surfaces |

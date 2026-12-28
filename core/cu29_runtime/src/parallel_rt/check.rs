@@ -37,18 +37,23 @@
 //!
 //! A [`Preset`] is the normal entry point. The size of a search multiplies with every
 //! option and grows about sevenfold per worker, so a preset is a list of searches that are
-//! each large in one direction only. What needs two directions at once, such as a failure
-//! next to an abort in [`Preset::Quick`], is not covered.
+//! each large in one direction only. What needs two directions at once, such as a second
+//! failure or a failure next to an abort in [`Preset::Quick`], is not covered.
 //!
 //! - [`Preset::Quick`] searches runs with one failure and runs with one abort. It fails when
 //!   a search exceeds its budget of 5 million states, which a debug build reaches after
-//!   about 25 seconds. Schedules of up to three workers take about 10 seconds in a debug
-//!   build. One of four workers can take 30 seconds, or a few seconds with optimization,
+//!   about 25 seconds. Schedules of up to three workers take about 12 seconds in a debug
+//!   build. One of four workers can take 35 seconds, or a few seconds with optimization,
 //!   and larger ones may not fit.
-//! - [`Preset::Extensive`] adds a failure together with an abort, a window of three, longer
-//!   runs and the built window without faults. Every search can use 40 million states and
-//!   about 6 GB. A search that exceeds this is reported as incomplete and does not fail the
-//!   test, so read the report. A search that an exhaustive one covers is left out.
+//! - [`Preset::Extensive`] adds a failure together with an abort, two failures, a window of
+//!   three, longer runs and the built window without faults. Every search can use 40
+//!   million states and about 6 GB. A search that exceeds this is reported as incomplete
+//!   and does not fail the test, so read the report. A search that an exhaustive one covers
+//!   is left out.
+//!
+//! Both presets check the rate mode of the build. A custom search with
+//! [`RateLimit::Both`] covers a rate target that the configuration adds or removes at
+//! startup.
 //!
 //! [`assert_app`] with [`CheckOptions`] runs one custom search, for example a narrower one
 //! for a schedule that does not fit the quick preset:
@@ -114,14 +119,24 @@
 //! - No deadlock: when no thread can run, all of them have exited.
 //! - The run can end from every state.
 //! - CopperLists launch and commit in order, once, when their steps are done and within
-//!   `max_in_flight`. The ones older than a failed one commit before the run ends.
-//! - Nothing launches after the dispatcher took a failure, or before the rate deadline.
-//! - The run ends with an error when something failed, and only then.
+//!   `max_in_flight`.
+//! - Every stage of a committed CopperList ran without an error, or was skipped because a
+//!   stage aborted the CopperList.
+//! - After a failure, no CopperList commits from the lowest failed one on, and every older
+//!   one commits before the run ends. Failed effects of the dispatcher and a wrong checkpoint
+//!   end the run at once. A worker that fails to start counts as a failure of the first
+//!   CopperList. One in which it has no step can have committed before that failure.
+//! - Nothing launches after the dispatcher stopped admission or saw a failure, or before the
+//!   rate deadline.
+//! - The run ends with an error when something failed, and only then. Unless the dispatcher
+//!   itself failed, it is the error of the lowest failed CopperList.
 //! - A stage runs after every declared dependency, on the storage of its CopperList.
 //!   The planner checks that the declared dependencies cover the graph; this check does
 //!   not.
 //! - A stage runs only after its own step asked whether the CopperList is aborted and was
 //!   told that it is not. A parallel stage can abort it right after that answer.
+//! - A stage runs only after its own step read the failure point after its last wait and found
+//!   the CopperList before it. A parallel stage can fail right after that read.
 //! - A CopperList commits as aborted when one of its stages aborted it, and only then.
 //!
 //! # Simplifications
@@ -145,11 +160,22 @@
 //!   grow, and `wait_until` tests the condition before the shutdown. The lane slot keeps
 //!   its CopperList until that is committed, which is not before this step is done.
 //!   Such a wait changes nothing and takes no park token.
-//! - `is_shut_down` when it is `true`, `completion_ready` when it is `true`, and
-//!   `wait_for_progress` when the generation moved on. These answers are final too.
+//! - `completion_ready` when it is `true`, and `wait_for_progress` when the generation moved
+//!   on. These answers are final too.
+//! - `failure_point` of a worker when it is at or below the CopperList of the step. The value
+//!   changes with every lower failure and with the shutdown, but it only goes down, and the
+//!   step only compares it with its CopperList. The model answers with the outcome of that
+//!   comparison, which is final. While the CopperList is before the failure point, and for
+//!   the dispatcher, which uses the value itself, the read is a scheduling point.
+//! - `next_admission` of a worker when something of the cycle was launched, by the same
+//!   argument: it only grows, and the step only compares it with the start of the cycle. When
+//!   nothing was launched, the answer is final once the dispatcher stopped admission or left
+//!   its loop, because a launch after that breaks a property.
 //! - `is_aborted` when no stage can abort. It is always `false` then.
 //! - `commit`. What it changes belongs to the dispatcher, apart from the slot that it
 //!   appends to the output queue. Appending early does not change what output takes first.
+//!   Whether a stage of the CopperList failed or was skipped is settled when its steps are
+//!   done, and a commit before that is itself a violation.
 //! - A stage, when the calls before it in the transition had no effect. No answer that
 //!   another thread gets depends on whether the stage ran. The failure and abort budgets
 //!   are counters, so the order in which they are used makes no difference.
@@ -324,14 +350,18 @@ pub enum ViolationKind {
     /// A CopperList was launched out of order, without capacity, before the rate deadline,
     /// or after the stop or a failure.
     LaunchSafety,
-    /// A CopperList was committed out of order or unfinished, or not at all.
+    /// A CopperList was committed out of order, unfinished or although it failed, or not at
+    /// all.
     CommitSafety,
     /// A stage ran before one it depends on, or on the wrong storage.
     CausalOrder,
     /// A stage ran without asking whether its CopperList is aborted, or the commit does not
     /// show what the stages asked for.
     AbortHandling,
-    /// The run lost an error or made one up.
+    /// A stage ran without asking, after its waits, whether an older or the same CopperList
+    /// failed.
+    FailureHandling,
+    /// The run lost an error, made one up, or kept the one of the wrong CopperList.
     RunResult,
 }
 
@@ -493,8 +523,12 @@ impl Display for CheckReport {
 ///
 /// Both functions have to be deterministic given the answers of their environment. They
 /// have to return after a bounded number of calls once every call answers with an
-/// error, `None` or `false`. From then on `is_shut_down` and `is_aborted` answer `true`,
-/// and `deadline_remaining` answers with some time.
+/// error, `None` or `false`. From then on `is_aborted` answers `true`, `deadline_remaining`
+/// answers with some time, and to a worker no CopperList is before the failure point.
+///
+/// `run_step` may only compare `failure_point` with the CopperList of the step and
+/// `next_admission` with the first one of its cycle. The model answers with any value on the
+/// same side.
 pub trait ScheduleLogic {
     fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
         core.pass(env)
@@ -590,8 +624,8 @@ pub fn assert_app<A: ParallelApp>(options: &CheckOptions) -> CheckReport {
 enum Call {
     ProgressGeneration,
     TryReclaimStorage,
-    TakeFailure,
     CompletionReady(u64),
+    FailurePoint,
     CommitInSync(u64),
     Commit(u64),
     ReleaseCommit(u64),
@@ -614,7 +648,10 @@ enum Call {
         worker: usize,
         target: u64,
     },
-    IsShutDown,
+    /// `next_admission` of a worker, reduced to whether it is above this CopperList.
+    AdmittedPast(u64),
+    /// `failure_point` of a worker, reduced to whether it is above this CopperList.
+    FailurePointPast(u64),
     IsAborted(u64),
     Stage {
         stage: Rc<str>,
@@ -633,7 +670,7 @@ impl Display for Call {
         match self {
             Self::ProgressGeneration => write!(f, "progress_generation()"),
             Self::TryReclaimStorage => write!(f, "try_reclaim_storage()"),
-            Self::TakeFailure => write!(f, "take_failure()"),
+            Self::FailurePoint => write!(f, "failure_point()"),
             Self::CompletionReady(clid) => write!(f, "completion_ready({clid})"),
             Self::CommitInSync(clid) => write!(f, "commit_in_sync({clid})"),
             Self::Commit(clid) => write!(f, "commit({clid})"),
@@ -656,7 +693,8 @@ impl Display for Call {
             Self::WaitProgress { worker, target } => {
                 write!(f, "wait_progress(worker {worker}, {target})")
             }
-            Self::IsShutDown => write!(f, "is_shut_down()"),
+            Self::AdmittedPast(clid) => write!(f, "next_admission() > {clid}"),
+            Self::FailurePointPast(clid) => write!(f, "failure_point() > {clid}"),
             Self::IsAborted(clid) => write!(f, "is_aborted({clid})"),
             Self::Stage { stage, clid } => write!(f, "stage {stage} on CopperList {clid}"),
             Self::Abort(clid) => write!(f, "abort({clid})"),
