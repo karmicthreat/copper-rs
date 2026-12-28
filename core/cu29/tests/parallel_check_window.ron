@@ -1,0 +1,6 @@
+(
+    runtime: (planner: (kind: Pipeline, config: {"max_in_flight": 8})),
+    logging: (copperlist_count: 16, enable_task_logging: false, enable_keyframe_logging: false),
+    tasks: [(id: "source", type: "Source"), (id: "sink", type: "Sink")],
+    cnx: [(src: "source", dst: "sink", msg: "u32")],
+)

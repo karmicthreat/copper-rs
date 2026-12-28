@@ -76,6 +76,27 @@ impl ScheduledStep {
     }
 }
 
+/// A step that has to be done before another one starts.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StepPrecedence {
+    pub worker: usize,
+    /// Index of the step in the worker's cycle.
+    pub position: u64,
+    /// How many cycles earlier the step runs.
+    pub lag: u64,
+}
+
+/// What the plan demands from every run, for checks of the compiled coordination.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredOrder {
+    /// Per worker and step: every declared dependency, those within a worker included.
+    pub precedences: Vec<Vec<Vec<StepPrecedence>>>,
+    /// Per CopperList of a cycle: the last step of each worker that takes part in it.
+    pub last_steps: Vec<Vec<(usize, u64)>>,
+}
+
 impl DistributedSchedule {
     /// Normalize a resolved serial or fixed worker plan without changing its order.
     pub fn from_assembled(assembled: &AssembledPlan) -> CuResult<Self> {
@@ -193,6 +214,54 @@ impl DistributedSchedule {
             progress: self.progress[index],
             dependent_workers: dependent_workers.into_iter().collect(),
             terminal: self.finish_counts[index] != 0,
+        })
+    }
+
+    /// The declared dependencies and the last steps by position in each worker's cycle.
+    /// This reads the plan and its dependencies only. It leaves out `progress`,
+    /// `finish_counts`, `completion` and the filtered `dependencies`, from which
+    /// [`Self::worker_steps`] derives waits and publications.
+    pub fn declared_order(&self) -> CuResult<DeclaredOrder> {
+        let plan = &self.plan;
+        let mut position_of = vec![None; plan.occurrences.len()];
+        let mut last_steps = vec![Vec::new(); plan.copperlists_per_cycle as usize];
+        let mut precedences = Vec::with_capacity(plan.workers.len());
+        for (worker_index, worker) in plan.workers.iter().enumerate() {
+            let mut steps = 0;
+            for &index in &worker.occurrences {
+                if self.base_of[index].is_some() {
+                    continue;
+                }
+                position_of[index] = Some((worker_index, steps));
+                let offset = plan.occurrences[index].copperlist as usize;
+                let entries: &mut Vec<(usize, u64)> = &mut last_steps[offset];
+                match entries.last_mut() {
+                    Some((worker, last)) if *worker == worker_index => *last = steps,
+                    _ => entries.push((worker_index, steps)),
+                }
+                steps += 1;
+            }
+            precedences.push(vec![Vec::new(); steps as usize]);
+        }
+        let position = |index: usize| {
+            position_of[index].ok_or_else(|| {
+                CuError::from(format!(
+                    "Dependency on occurrence {index}, which no worker runs"
+                ))
+            })
+        };
+        for &(from, to, lag) in &self.reference_dependencies {
+            let (worker, from_position) = position(from)?;
+            let (to_worker, to_position) = position(to)?;
+            precedences[to_worker][to_position as usize].push(StepPrecedence {
+                worker,
+                position: from_position,
+                lag: u64::from(lag),
+            });
+        }
+        Ok(DeclaredOrder {
+            precedences,
+            last_steps,
         })
     }
 

@@ -7,6 +7,7 @@
 use super::LaneExecutor;
 use super::ProcessStepOutcome;
 use super::ProcessStepResult;
+use crate::planner::ScheduledStep;
 use crate::planner::StepWait;
 use cu29_traits::CuError;
 
@@ -108,6 +109,30 @@ pub struct WorkerStep<'a> {
     pub waits: &'a [StepWait],
     /// `None` when neither a worker nor the dispatcher waits for this step.
     pub publish: Option<StepPublish<'a>>,
+}
+
+impl<'a> WorkerStep<'a> {
+    /// The descriptor of `step`, which `worker` runs in a schedule of
+    /// `copperlists_per_cycle`. The worker's progress grows by `worker_length` per cycle.
+    pub fn from_scheduled(
+        step: &'a ScheduledStep,
+        worker: usize,
+        worker_length: u64,
+        copperlists_per_cycle: u64,
+    ) -> Self {
+        Self {
+            copperlists_per_cycle,
+            copperlist_offset: step.copperlist_offset,
+            waits: &step.waits,
+            publish: step.publishes().then_some(StepPublish {
+                worker,
+                worker_length,
+                progress: step.progress,
+                dependent_workers: &step.dependent_workers,
+                terminal: step.terminal,
+            }),
+        }
+    }
 }
 
 /// Progress that a worker publishes after a step.

@@ -1,0 +1,42 @@
+(
+    missions: [(id: "threaded"), (id: "serial")],
+    runtime: (
+        rate_target_hz: 100,
+        planner: (
+            kind: ExplicitSchedule,
+            config: {
+                "plan": (
+                    missions: {
+                        "threaded": (
+                            copperlists_per_cycle: 1,
+                            max_in_flight: 2,
+                            steps: [
+                                (key: "mission:threaded|task:source|phase:whole", copperlist: 0),
+                                (key: "mission:threaded|task:sink|phase:whole", copperlist: 0),
+                            ],
+                            workers: [
+                                (id: "front", placement: (kind: "thread"), steps: [0]),
+                                (id: "back", placement: (kind: "thread"), steps: [1]),
+                            ],
+                            dependencies: [(from: 0, to: 1, cycle_lag: 0)],
+                        ),
+                        "serial": (
+                            copperlists_per_cycle: 1,
+                            max_in_flight: 1,
+                            steps: [
+                                (key: "mission:serial|task:source|phase:whole", copperlist: 0),
+                                (key: "mission:serial|task:sink|phase:whole", copperlist: 0),
+                            ],
+                            workers: [
+                                (id: "main", placement: (kind: "main"), steps: [0, 1]),
+                            ],
+                        ),
+                    },
+                ),
+            },
+        ),
+    ),
+    logging: (copperlist_count: 3),
+    tasks: [(id: "source", type: "Source"), (id: "sink", type: "Sink")],
+    cnx: [(src: "source", dst: "sink", msg: "u32")],
+)
