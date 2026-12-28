@@ -222,19 +222,20 @@ mod imp {
 #[cfg(all(feature = "std", feature = "parallel-rt"))]
 mod lanes {
     use super::{CachePadded, ProcessStepOutcome, ProcessStepResult};
+    use crate::sync_compat::lanes::AtomicBool;
+    use crate::sync_compat::lanes::AtomicPtr;
+    use crate::sync_compat::lanes::AtomicU8;
+    use crate::sync_compat::lanes::AtomicU64;
+    use crate::sync_compat::lanes::AtomicUsize;
+    use crate::sync_compat::lanes::OnceLock;
+    use crate::sync_compat::lanes::SPIN_ROUNDS;
+    use crate::sync_compat::lanes::spin_loop;
+    use crate::sync_compat::lanes::thread;
+    use crate::sync_compat::lanes::thread::Thread;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
-    use core::sync::atomic::AtomicBool;
-    use core::sync::atomic::AtomicPtr;
-    use core::sync::atomic::AtomicU8;
-    use core::sync::atomic::AtomicU64;
-    use core::sync::atomic::AtomicUsize;
     use core::sync::atomic::Ordering;
     use cu29_traits::CuError;
-    use std::sync::OnceLock;
-    use std::thread::Thread;
-
-    const SPIN_ROUNDS: u32 = 256;
 
     const ERROR_EMPTY: u8 = 0;
     const ERROR_WRITING: u8 = 1;
@@ -302,7 +303,7 @@ mod lanes {
                     .collect(),
                 copperlists_per_cycle: u64::from(copperlists_per_cycle.max(1)),
                 dispatcher_generation: CachePadded::new(AtomicU64::new(0)),
-                dispatcher: std::thread::current(),
+                dispatcher: thread::current(),
                 worker_threads: (0..workers).map(|_| OnceLock::new()).collect(),
                 failure: CachePadded::new(FailureSlot {
                     state: AtomicU8::new(ERROR_EMPTY),
@@ -339,7 +340,7 @@ mod lanes {
                     if self.shutdown.load(Ordering::Acquire) {
                         return false;
                     }
-                    core::hint::spin_loop();
+                    spin_loop();
                 }
                 if condition() {
                     return true;
@@ -347,13 +348,13 @@ mod lanes {
                 if self.shutdown.load(Ordering::Acquire) {
                     return false;
                 }
-                std::thread::park();
+                thread::park();
             }
         }
 
         pub fn register_worker(&self, worker: usize) {
             self.worker_threads[worker]
-                .set(std::thread::current())
+                .set(thread::current())
                 .unwrap_or_else(|_| panic!("lane worker {worker} registered twice"));
         }
 
@@ -366,9 +367,9 @@ mod lanes {
                 return;
             }
             if let Some(timeout) = timeout {
-                std::thread::park_timeout(timeout);
+                thread::park_timeout(timeout);
             } else {
-                std::thread::park();
+                thread::park();
             }
         }
 
@@ -524,6 +525,11 @@ mod lanes {
 
 #[cfg(all(feature = "std", feature = "parallel-rt"))]
 pub use lanes::LaneExecutor;
+
+/// Thread API of the generated dispatcher and workers.
+#[cfg(all(feature = "std", feature = "parallel-rt"))]
+#[doc(hidden)]
+pub use crate::sync_compat::lanes::thread;
 
 #[cfg(not(all(feature = "std", feature = "parallel-rt")))]
 mod imp {

@@ -200,6 +200,8 @@ pub mod __private {
     use crate::prelude::{
         CuResult, LogStream, SectionContext, SectionStorage, UnifiedLogType, UnifiedLogWrite,
     };
+    #[cfg(feature = "parallel-rt")]
+    pub use cu29_runtime::parallel_rt::thread;
     pub use cu29_value::StaticValue;
     use sync::{Arc, Mutex};
 

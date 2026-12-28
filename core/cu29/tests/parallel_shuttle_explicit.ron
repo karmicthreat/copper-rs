@@ -1,0 +1,34 @@
+(
+    runtime: (
+        planner: (
+            kind: ExplicitSchedule,
+            config: {
+                "plan": (
+                    missions: {
+                        "default": (
+                            copperlists_per_cycle: 2,
+                            max_in_flight: 2,
+                            steps: [
+                                (key: "mission:default|task:source|phase:whole", copperlist: 0),
+                                (key: "mission:default|task:sink|phase:whole", copperlist: 0),
+                                (key: "mission:default|task:source|phase:whole", copperlist: 1),
+                                (key: "mission:default|task:sink|phase:whole", copperlist: 1),
+                            ],
+                            // Both sources run before the older CopperList's sink.
+                            workers: [
+                                (id: "worker", placement: (kind: "thread"), steps: [0, 2, 1, 3]),
+                            ],
+                        ),
+                    },
+                ),
+            },
+        ),
+    ),
+    logging: (enable_task_logging: false, enable_keyframe_logging: false),
+    monitors: [(type: "ShutdownOnError")],
+    tasks: [
+        (id: "source", type: "Source", config: {"fail_on": 1}),
+        (id: "sink", type: "Sink"),
+    ],
+    cnx: [(src: "source", dst: "sink", msg: "u32")],
+)

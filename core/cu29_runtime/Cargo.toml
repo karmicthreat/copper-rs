@@ -86,6 +86,9 @@ cudarc = { version = "0.19", optional = true, default-features = false, features
   "cuda-version-from-build-system",
 ] }
 
+[target.'cfg(cu_shuttle)'.dependencies]
+shuttle = { workspace = true }
+
 [dev-dependencies]
 heapless = { workspace = true }
 serde_json = "1.0"
