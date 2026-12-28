@@ -3,8 +3,8 @@
 
 use cu29::config::read_configuration;
 use cu29::parallel_rt::check::{
-    CheckOptions, CheckReport, Faults, RateLimit, ViolationKind, assert_app, check_app,
-    check_compiled_schedule, check_schedule,
+    Capacity, CheckOptions, CheckReport, Faults, RateLimit, ViolationKind, Window, assert_app,
+    check_app, check_compiled_schedule, check_schedule,
 };
 use cu29::parallel_rt::{ParallelApp, ParallelSchedule};
 use cu29::planner::{DistributedSchedule, assemble_runtime_plan_for_mission};
@@ -12,6 +12,7 @@ use cu29::prelude::*;
 use explicit::Explicit;
 use healthy::Healthy;
 use missions::{Serial, Threaded};
+use wide_window::WideWindow;
 
 #[derive(Reflect)]
 struct Source;
@@ -72,6 +73,14 @@ mod missions {
     struct App {}
     pub type Threaded = threaded::App;
     pub type Serial = serial::App;
+}
+
+mod wide_window {
+    use super::*;
+
+    #[copper_runtime(config = "tests/parallel_check_window.ron")]
+    struct App {}
+    pub type WideWindow = App;
 }
 
 fn with_failures(failures: u32) -> CheckOptions {
@@ -135,6 +144,35 @@ fn assert_app_refuses_an_incomplete_search() {
         ..with_failures(0)
     };
     assert_app::<Healthy>(&options);
+}
+
+/// Four CopperLists do not fill a window of eight, so the check uses a smaller one.
+#[test]
+fn wide_window_is_scaled_down() {
+    let report = assert_app::<WideWindow>(&with_failures(1));
+    println!("{report}");
+    let capacity = |max_in_flight, storage_slots| Capacity {
+        max_in_flight,
+        storage_slots,
+    };
+    assert_eq!(report.capacity, capacity(2, 3));
+    assert_eq!(report.built_capacity, capacity(8, 16));
+    assert!(report.reached.window_limit);
+    assert!(
+        report
+            .to_string()
+            .contains("not a proof for the built size")
+    );
+}
+
+#[test]
+#[should_panic(expected = "A launch was never held back by the window of 8 CopperLists")]
+fn assert_app_refuses_a_window_that_never_fills() {
+    let options = CheckOptions {
+        window: Window::AsBuilt,
+        ..with_failures(0)
+    };
+    assert_app::<WideWindow>(&options);
 }
 
 #[test]

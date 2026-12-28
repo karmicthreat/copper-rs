@@ -1,5 +1,7 @@
 //! What the checker reads from a schedule.
 
+use super::Capacity;
+use super::Window;
 use crate::parallel_rt::ParallelSchedule;
 use crate::parallel_rt::ParallelStep;
 use crate::parallel_rt::WorkerCompletion;
@@ -8,12 +10,17 @@ use crate::planner::CuPlanPlacement;
 use crate::planner::DistributedSchedule;
 use crate::planner::ScheduledStep;
 use crate::planner::StepPrecedence;
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use cu29_traits::CuError;
 use cu29_traits::CuResult;
+
+/// The window that [`Window::Automatic`] scales to. With three, a schedule of four workers
+/// exceeds the default state budget as soon as a run can fail.
+const AUTOMATIC_WINDOW: usize = 2;
 
 /// One schedule: the tables the generated code runs from, then the facts that the
 /// properties compare against. The second group is not derived from the first, so a
@@ -118,6 +125,44 @@ impl<'a> ScheduleTables<'a> {
             precedences: declared.precedences,
             last_steps: declared.last_steps,
         })
+    }
+}
+
+impl ScheduleTables<'_> {
+    pub(super) fn capacity(&self) -> Capacity {
+        Capacity {
+            max_in_flight: self.max_in_flight,
+            storage_slots: self.storage_slots,
+        }
+    }
+
+    /// The schedule with the window that `window` asks for in a run of `copperlists`. The
+    /// module documentation of the check tells what a smaller window keeps.
+    pub(super) fn with_window(&self, window: Window, copperlists: u64) -> CuResult<Self> {
+        let built = self.max_in_flight;
+        let smallest = self.copperlists_per_cycle as usize;
+        let max_in_flight = match window {
+            Window::AsBuilt => built,
+            Window::Automatic if copperlists > built as u64 => built,
+            Window::Automatic => smallest.max(AUTOMATIC_WINDOW).min(built),
+            Window::Scaled(size) if (smallest..=built).contains(&size) => size,
+            Window::Scaled(size) => {
+                return Err(CuError::from(format!(
+                    "A window of {size} CopperLists is not between the {smallest} of a cycle and \
+                     the {built} of the build"
+                )));
+            }
+        };
+        let mut tables = self.clone();
+        if max_in_flight < built {
+            let spare = self
+                .storage_slots
+                .checked_sub(built + self.reservation_horizon)
+                .ok_or_else(|| CuError::from("The schedule has less storage than it needs"))?;
+            tables.max_in_flight = max_in_flight;
+            tables.storage_slots = max_in_flight + self.reservation_horizon + spare.min(1);
+        }
+        Ok(tables)
     }
 }
 

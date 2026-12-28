@@ -4,9 +4,11 @@
 //! transition. They call the logic under test with environments that act on
 //! [`Shared`]. Each environment method mirrors the generated `ParallelDispatchEnv` or
 //! the forwarding of `LaneExecutor`.
+//! [`outside_step`] stands for code that the dispatcher calls and that parks on its own.
 
 use super::Call;
 use super::CheckOptions;
+use super::Reached;
 use super::ScheduleLogic;
 use super::ViolationKind;
 use super::lane_model::LaneModel;
@@ -75,6 +77,8 @@ pub(super) struct Shared {
     faulted: bool,
     /// A worker could not start.
     startup_faulted: bool,
+    /// Per lane slot: a stage asked to abort its CopperList.
+    aborts_asked: Vec<bool>,
 }
 
 /// The rate deadline as the dispatcher's clock shows it.
@@ -153,6 +157,7 @@ pub(super) struct Transition<T> {
     /// The call at which the thread stopped.
     pub(super) pending: Option<Call>,
     pub(super) log: Vec<String>,
+    pub(super) reached: Reached,
 }
 
 impl<T> Transition<T> {
@@ -162,15 +167,25 @@ impl<T> Transition<T> {
             finding: None,
             pending: None,
             log,
+            reached: Reached::default(),
         }
     }
 
     fn blocked(call: Call) -> Self {
         Self {
+            pending: Some(call),
+            ..Self::none()
+        }
+    }
+
+    /// The thread has nothing to do.
+    fn none() -> Self {
+        Self {
             next: None,
             finding: None,
-            pending: Some(call),
+            pending: None,
             log: Vec::new(),
+            reached: Reached::default(),
         }
     }
 }
@@ -207,6 +222,7 @@ impl Setup<'_> {
             oldest_failure: None,
             faulted: false,
             startup_faulted: false,
+            aborts_asked: vec![false; tables.max_in_flight],
         }
     }
 
@@ -229,6 +245,10 @@ impl Setup<'_> {
 
     fn storage_slot(&self, clid: u64) -> usize {
         (clid % self.tables.storage_slots as u64) as usize
+    }
+
+    fn lane_slot(&self, clid: u64) -> usize {
+        (clid % self.tables.max_in_flight as u64) as usize
     }
 
     /// The generated `completion_ready`.
@@ -328,6 +348,7 @@ struct DispatchModel<'a> {
     local: DispatcherLocal,
     finding: Option<Finding>,
     generation_reads: usize,
+    reached: Reached,
 }
 
 const EFFECT_FAILED: &str = "injected effect failure";
@@ -407,17 +428,27 @@ impl DispatchEnv for DispatchModel<'_> {
             let setup = self.setup;
             let shared = &mut self.shared;
             let expected = shared.next_commit;
+            let outcome = shared.lanes.completion_outcome(clid);
             let problem = if clid != expected {
                 Some(format!("CopperList {expected} is next to commit"))
             } else if !setup.is_complete(shared, clid) {
                 Some(format!("CopperList {clid} has unfinished steps"))
-            } else if shared.lanes.completion_outcome(clid).is_none() {
+            } else if outcome.is_none() {
                 Some(format!("The lane slot of CopperList {clid} was reused"))
             } else {
                 None
             };
             if let Some(problem) = problem {
                 return violated(&mut self.finding, ViolationKind::CommitSafety, problem);
+            }
+            let aborted = outcome == Some(ProcessStepOutcome::AbortCopperList);
+            if aborted != shared.aborts_asked[setup.lane_slot(clid)] {
+                let problem = if aborted {
+                    format!("CopperList {clid} commits as aborted, but no stage aborted it")
+                } else {
+                    format!("CopperList {clid} commits as if no stage had aborted it")
+                };
+                return violated(&mut self.finding, ViolationKind::AbortHandling, problem);
             }
             shared.next_commit += 1;
             let slot = setup.storage_slot(clid);
@@ -490,6 +521,7 @@ impl DispatchEnv for DispatchModel<'_> {
                 let reserved =
                     (clid..=clid + horizon).all(|clid| shared.free_slots[setup.storage_slot(clid)]);
                 if !reserved {
+                    self.reached.storage_refusal = true;
                     return Effect::Done(Ok(false));
                 }
                 let in_flight = clid.saturating_sub(shared.next_commit);
@@ -503,6 +535,14 @@ impl DispatchEnv for DispatchModel<'_> {
                     Some(format!(
                         "Launch of CopperList {clid} after the stop request"
                     ))
+                } else if self.local.fatal_error {
+                    Some(format!(
+                        "Launch of CopperList {clid} after the dispatcher took a failure"
+                    ))
+                } else if self.local.deadline == Deadline::Ahead {
+                    Some(format!(
+                        "Launch of CopperList {clid} before the rate deadline"
+                    ))
                 } else {
                     None
                 };
@@ -511,6 +551,10 @@ impl DispatchEnv for DispatchModel<'_> {
                 }
                 shared.free_slots[setup.storage_slot(clid)] = false;
                 shared.lanes.admit(clid);
+                shared.aborts_asked[setup.lane_slot(clid)] = false;
+                let launched = clid - setup.first_clid();
+                self.reached.storage_slot_reuse |= launched >= setup.tables.storage_slots as u64;
+                self.reached.lane_slot_reuse |= launched >= setup.tables.max_in_flight as u64;
                 Effect::Done(Ok(true))
             });
         effect_result(reply)
@@ -676,8 +720,8 @@ pub(super) fn dispatcher_step<L: ScheduleLogic>(
                         kind: ViolationKind::RunResult,
                         detail: detail.into(),
                     }),
-                    pending: None,
                     log: line("joined the workers"),
+                    ..Transition::none()
                 });
             }
             Ok(Transition::to(
@@ -690,12 +734,7 @@ pub(super) fn dispatcher_step<L: ScheduleLogic>(
                 }),
             ))
         }
-        Dispatcher::Exited => Ok(Transition {
-            next: None,
-            finding: None,
-            pending: None,
-            log: Vec::new(),
-        }),
+        Dispatcher::Exited => Ok(Transition::none()),
     }
 }
 
@@ -716,6 +755,7 @@ fn dispatcher_pass<L: ScheduleLogic>(
         local: local.clone(),
         finding: None,
         generation_reads: 0,
+        reached: Reached::default(),
     };
     let mut next_core = core.clone();
     let result = L::pass(&mut next_core, &mut env);
@@ -725,6 +765,7 @@ fn dispatcher_pass<L: ScheduleLogic>(
         local,
         mut finding,
         generation_reads,
+        mut reached,
         ..
     } = env;
     if replay.diverged() {
@@ -757,11 +798,16 @@ fn dispatcher_pass<L: ScheduleLogic>(
                 ));
             }
             match result {
-                Ok(DispatchPass::Continue) => Some(Dispatcher::Pass {
-                    core: next_core,
-                    answers: Vec::new(),
-                    local,
-                }),
+                Ok(DispatchPass::Continue) => {
+                    reached.window_limit = !next_core.stop_launching()
+                        && next_core.in_flight() == setup.tables.max_in_flight
+                        && next_launch_clid(&next_core) == next_launch_clid(core);
+                    Some(Dispatcher::Pass {
+                        core: next_core,
+                        answers: Vec::new(),
+                        local,
+                    })
+                }
                 Ok(DispatchPass::Exit) => {
                     // An older CopperList can still commit unless the checkpoint is lost.
                     let launched = shared.lanes.next_admission();
@@ -792,7 +838,32 @@ fn dispatcher_pass<L: ScheduleLogic>(
         finding,
         pending,
         log,
+        reached,
     })
+}
+
+fn next_launch_clid(core: &DispatchCore) -> u64 {
+    core.next_commit_clid() + core.in_flight() as u64
+}
+
+/// Code outside the runtime parks on the dispatcher's thread and consumes its token. A
+/// pass calls such code between its checks and its wait. A parked dispatcher runs none.
+pub(super) fn outside_step(
+    dispatcher: &Dispatcher,
+    shared: &Shared,
+    traced: bool,
+) -> Transition<()> {
+    let in_loop = matches!(
+        dispatcher,
+        Dispatcher::Pass { local, .. } if local.parked == DispatcherPark::No
+    );
+    if !in_loop || !shared.lanes.has_dispatcher_token() {
+        return Transition::none();
+    }
+    let mut shared = shared.clone();
+    shared.lanes.unpark_dispatcher_thread();
+    let log = traced.then(|| "consumes the dispatcher's park token".into());
+    Transition::to((), shared, log.into_iter().collect())
 }
 
 struct WorkerState<'a> {
@@ -804,6 +875,8 @@ struct WorkerState<'a> {
     finding: Option<Finding>,
     /// No call of this transition had an effect.
     pure: bool,
+    /// The CopperList that the step was told is not aborted.
+    not_aborted: Option<u64>,
 }
 
 /// `LaneExecutor` as one worker sees it. Every call touches shared state.
@@ -884,6 +957,15 @@ impl WorkerModel<'_> {
                     format!("Stage {stage} got the storage of another CopperList"),
                 );
             }
+            if state.not_aborted != Some(clid) {
+                return violated(
+                    finding,
+                    ViolationKind::AbortHandling,
+                    format!(
+                        "Stage {stage} runs without an answer that CopperList {clid} is not aborted"
+                    ),
+                );
+            }
             let missing = setup.tables.precedences[self.worker][self.step]
                 .iter()
                 .find(|precedence| {
@@ -921,7 +1003,10 @@ impl WorkerModel<'_> {
             let outcome = options[choices.choose(count)];
             match outcome {
                 StageOutcome::Continue => {}
-                StageOutcome::AbortCopperList => shared.aborts_left -= 1,
+                StageOutcome::AbortCopperList => {
+                    shared.aborts_left -= 1;
+                    shared.aborts_asked[setup.lane_slot(clid)] = true;
+                }
                 StageOutcome::Error => {
                     shared.failures_left -= 1;
                     shared.faulted = true;
@@ -976,14 +1061,19 @@ impl WorkerLanes for WorkerModel<'_> {
         let aborted = state.shared.lanes.is_aborted(clid);
         let never_aborts = self.setup.options.aborts == 0;
         let scope = self.setup.scope(never_aborts && !aborted);
-        state.replay.call(Call::IsAborted(clid), scope, true, || {
+        let answer = state.replay.call(Call::IsAborted(clid), scope, true, || {
             if aborted {
                 // The step skips its stage.
                 state.shared.steps_done[self.worker] += 1;
                 state.pure = false;
             }
             Effect::Done(aborted)
-        })
+        });
+        // A replayed step gets the recorded answer, so this holds in later transitions.
+        if !answer {
+            state.not_aborted = Some(clid);
+        }
+        answer
     }
 
     fn abort(&self, clid: u64) {
@@ -1068,6 +1158,7 @@ fn run_from<L: ScheduleLogic>(
             failed: None,
             finding: None,
             pure: !acted,
+            not_aborted: None,
         }),
     };
     let pass = L::run_step(
@@ -1123,6 +1214,7 @@ fn run_from<L: ScheduleLogic>(
         finding,
         pending,
         log,
+        reached: Reached::default(),
     })
 }
 
@@ -1234,12 +1326,7 @@ pub(super) fn worker_step<L: ScheduleLogic>(
                 run_from::<L>(setup, worker, position, shared, false, choices, traced)?;
             enter_step::<L>(setup, worker, transition, choices, traced)
         }
-        Worker::Exited { .. } => Ok(Transition {
-            next: None,
-            finding: None,
-            pending: None,
-            log: Vec::new(),
-        }),
+        Worker::Exited { .. } => Ok(Transition::none()),
     }
 }
 
@@ -1247,12 +1334,7 @@ pub(super) fn worker_step<L: ScheduleLogic>(
 pub(super) fn output_step(shared: &Shared, traced: bool) -> Transition<()> {
     let mut shared = shared.clone();
     let Some(slot) = shared.output_queue.pop_front() else {
-        return Transition {
-            next: None,
-            finding: None,
-            pending: None,
-            log: Vec::new(),
-        };
+        return Transition::none();
     };
     shared.output_done.push_back(slot);
     let log = traced.then(|| format!("returns storage slot {slot}"));

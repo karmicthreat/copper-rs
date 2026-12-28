@@ -154,6 +154,13 @@ impl DispatchCore {
         self.in_flight
     }
 
+    /// Whether the dispatcher launches nothing more, after a stop request or a failure.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn stop_launching(&self) -> bool {
+        self.stop_launching
+    }
+
     /// Runs one pass of the dispatcher.
     #[inline]
     pub fn pass<E: DispatchEnv>(&mut self, env: &mut E) -> CuResult<DispatchPass> {
@@ -247,6 +254,14 @@ impl DispatchCore {
 
 #[cfg(test)]
 impl DispatchCore {
+    /// Makes the next pass launch in spite of a failure. The schedule checker has to find
+    /// this.
+    pub(super) fn resume_launching_after_failure(&mut self) {
+        if self.fatal {
+            self.stop_launching = false;
+        }
+    }
+
     /// [`Self::pass`] with a fault that it once had: the wait reads the deadline again. If
     /// the deadline passes after the first read, nothing is launched and nothing ends the
     /// wait. The schedule checker has to find this.

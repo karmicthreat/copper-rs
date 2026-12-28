@@ -62,6 +62,9 @@ pr-check:
 	cargo +stable clippy -p cu29 --features logstream --test logstream_runtime -- --deny warnings
 	cargo +stable test -p cu29 --features logstream --test logstream_runtime
 	cargo +stable test -p cu29 --features parallel-rt --test parallel_rate_deadline
+	cargo +stable test -p cu29-runtime --features parallel-rt --lib parallel_rt
+	cargo +stable test -p cu29 --features parallel-rt --test parallel_check
+	CARGO_TARGET_DIR=target/shuttle RUSTFLAGS="--cfg cu_shuttle" cargo +stable test -p cu29 --features parallel-rt --test parallel_shuttle
 	cargo +stable test -p cu29 --features telemetry,memory_monitoring --test manual_telemetry
 	cargo +stable clippy -p cu-logstream-demo --all-targets --features replay -- --deny warnings
 	cargo +stable test -p cu29-runtime --test replay_primitives --features cu29/async-cl-io

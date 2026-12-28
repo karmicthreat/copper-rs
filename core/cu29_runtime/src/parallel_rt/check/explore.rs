@@ -8,6 +8,7 @@
 use super::CheckOptions;
 use super::CheckReport;
 use super::RateLimit;
+use super::Reached;
 use super::ScheduleLogic;
 use super::Violation;
 use super::ViolationKind;
@@ -22,6 +23,7 @@ use super::model::describe_dispatcher;
 use super::model::describe_worker;
 use super::model::dispatcher_step;
 use super::model::output_step;
+use super::model::outside_step;
 use super::model::worker_step;
 use super::replay::Choices;
 use super::tables::ScheduleTables;
@@ -140,6 +142,19 @@ const SHARED: usize = 0;
 const DISPATCHER: usize = 1;
 const FIRST_WORKER: usize = 2;
 
+/// Code outside the runtime that runs on the dispatcher's thread. It has no part of its
+/// own: see [`part_of`].
+const OUTSIDE: usize = usize::MAX;
+
+/// Position of the part that a transition of `thread` depends on, besides the shared one.
+fn part_of(thread: usize) -> usize {
+    if thread == OUTSIDE {
+        DISPATCHER
+    } else {
+        thread
+    }
+}
+
 /// A result of a thread's transition.
 #[derive(Clone)]
 struct Successor {
@@ -162,6 +177,7 @@ struct Explorer<'a, L> {
     edges: Vec<u32>,
     /// End of each explored state's range in `edges`.
     edge_ends: Vec<usize>,
+    reached: Reached,
     logic: core::marker::PhantomData<L>,
 }
 
@@ -179,6 +195,7 @@ struct Stored {
     finding: Option<Finding>,
     pending: Option<super::Call>,
     log: Vec<String>,
+    reached: Reached,
 }
 
 pub(super) fn explore<L: ScheduleLogic>(
@@ -196,6 +213,8 @@ pub(super) fn explore<L: ScheduleLogic>(
     };
     let per_cycle = u64::from(tables.copperlists_per_cycle);
     let copperlists = options.copperlists.max(1).div_ceil(per_cycle) * per_cycle;
+    let built_capacity = tables.capacity();
+    let tables = &tables.with_window(options.window, copperlists)?;
     let setup = Setup {
         tables,
         options,
@@ -213,6 +232,7 @@ pub(super) fn explore<L: ScheduleLogic>(
         successors: Vec::new(),
         edges: Vec::new(),
         edge_ends: Vec::new(),
+        reached: Reached::default(),
         logic: core::marker::PhantomData,
     };
     let (complete, violation) = explorer.run()?;
@@ -223,11 +243,19 @@ pub(super) fn explore<L: ScheduleLogic>(
         copperlists,
         options: options.clone(),
         async_output: tables.async_output,
+        capacity: tables.capacity(),
+        built_capacity,
+        reached: explorer.reached,
         violation,
     })
 }
 
 impl<L: ScheduleLogic> Explorer<'_, L> {
+    /// The threads that can have a transition in a state of `width` parts.
+    fn threads(&self, width: usize) -> impl Iterator<Item = usize> + use<L> {
+        (DISPATCHER..width).chain(self.setup.options.outside_parks.then_some(OUTSIDE))
+    }
+
     fn add_initial_states(&mut self) -> CuResult<()> {
         let deadlines: &[Deadline] = match self.setup.options.rate_limit {
             RateLimit::Off => &[Deadline::Unlimited],
@@ -259,14 +287,14 @@ impl<L: ScheduleLogic> Explorer<'_, L> {
             }
             let parts = self.states.get(state).to_vec();
             let edges = self.edges.len();
-            for thread in DISPATCHER..parts.len() {
+            for thread in self.threads(parts.len()) {
                 match self.thread_successors(thread, &parts)? {
                     Expansion::Successors(range) => {
                         for index in range {
                             let successor = self.successors[index].clone();
                             let mut next = parts.clone();
                             next[SHARED] = successor.shared;
-                            next[thread] = successor.part;
+                            next[part_of(thread)] = successor.part;
                             let (next, new) = self.states.insert(&next)?;
                             if new {
                                 self.parents.push(state as u32);
@@ -313,7 +341,7 @@ impl<L: ScheduleLogic> Explorer<'_, L> {
     }
 
     fn thread_successors(&mut self, thread: usize, parts: &[u32]) -> CuResult<Expansion> {
-        let key = (thread, parts[thread], parts[SHARED]);
+        let key = (thread, parts[part_of(thread)], parts[SHARED]);
         if let Some(range) = self.known.get(&key) {
             return Ok(Expansion::Successors(range.clone()));
         }
@@ -321,6 +349,7 @@ impl<L: ScheduleLogic> Explorer<'_, L> {
         let mut choices = Choices::default();
         loop {
             let stored = self.step(thread, parts, &mut choices, false)?;
+            self.reached.merge(stored.reached);
             if let Some(successor) = stored.successor {
                 self.successors.push(successor);
             } else if stored.finding.is_some() {
@@ -367,10 +396,16 @@ impl<L: ScheduleLogic> Explorer<'_, L> {
                 finding: transition.finding,
                 pending: transition.pending,
                 log: transition.log,
+                reached: transition.reached,
             })
         }
 
         let shared = self.shared.get(parts[SHARED]);
+        if thread == OUTSIDE {
+            let dispatcher = parts[DISPATCHER];
+            let transition = outside_step(&self.dispatchers.get(dispatcher), &shared, traced);
+            return store(transition, &mut self.shared, |()| Ok(dispatcher));
+        }
         if thread == DISPATCHER {
             let state = self.dispatchers.get(parts[thread]);
             let transition = dispatcher_step::<L>(&self.setup, &state, &shared, choices, traced)?;
@@ -426,6 +461,9 @@ impl<L: ScheduleLogic> Explorer<'_, L> {
         if thread == DISPATCHER {
             return "dispatcher".into();
         }
+        if thread == OUTSIDE {
+            return "outside code".into();
+        }
         match self.setup.tables.worker_ids.get(thread - FIRST_WORKER) {
             Some(id) => format!("worker {} '{id}'", thread - FIRST_WORKER),
             None => "output".into(),
@@ -460,14 +498,14 @@ impl<L: ScheduleLogic> Explorer<'_, L> {
 
     /// Runs the transition between two states again to record its calls.
     fn transition_log(&mut self, from: &[u32], to: &[u32]) -> CuResult<Vec<String>> {
-        for thread in DISPATCHER..from.len() {
+        for thread in self.threads(from.len()) {
             let mut choices = Choices::default();
             loop {
                 let stored = self.step(thread, from, &mut choices, true)?;
                 if let Some(successor) = stored.successor {
                     let mut next = from.to_vec();
                     next[SHARED] = successor.shared;
-                    next[thread] = successor.part;
+                    next[part_of(thread)] = successor.part;
                     if next == to {
                         return Ok(self.name_lines(thread, stored.log));
                     }

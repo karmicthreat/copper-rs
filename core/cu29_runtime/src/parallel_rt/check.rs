@@ -24,6 +24,27 @@
 //! configuration that is given at startup can add or remove the rate target:
 //! [`RateLimit::Both`] covers that.
 //!
+//! # Window
+//!
+//! The dispatcher keeps at most `max_in_flight` CopperLists in flight, the window. A run
+//! that launches no more than that never meets the limit and reuses no slot, so it says
+//! little about either. By default [`Window::Automatic`] therefore checks a smaller window
+//! when [`CheckOptions::copperlists`] does not exceed the built one.
+//!
+//! The dispatcher and the workers compare the number of CopperLists in flight with the
+//! window and index the lane ring by it, and nothing else depends on it. The storage keeps
+//! what tells the cases apart: `window + reservation_horizon` slots, and one more when the
+//! build has any to spare. Without a spare slot a full window is also full storage, and the
+//! refused launch hides a dispatcher that ignores the window. A scaled check covers the
+//! same comparisons and the same reuse of slots as the built size, but it is not a proof
+//! for the built size. For that, use [`Window::AsBuilt`] and more CopperLists. A window of
+//! two also leaves out what takes three CopperLists in flight, such as a launch while the
+//! dispatcher commits the ones older than a failed one: [`Window::Scaled`] covers that at
+//! the price of more states.
+//!
+//! [`CheckReport::reached`] tells what the search came across. [`assert_app`] fails when no
+//! launch was held back by the window: see [`CheckOptions::require_window_limit`].
+//!
 //! # Coverage
 //!
 //! The scheduling points are the calls of [`DispatchEnv`] and [`WorkerLanes`] that touch
@@ -38,16 +59,31 @@
 //! pass at any time, and the stop request can arrive between any two cycles. A timed
 //! wait can end early. An untimed park ends only when the thread is unparked.
 //!
+//! `thread::park` returns at once when an unpark came before it, and consumes that token.
+//! The dispatcher calls code that can park: the stop callback of the caller, the monitor,
+//! logging. When such code consumes the token of a worker's wake-up, only the progress
+//! generation keeps the dispatcher from sleeping through it. With
+//! [`CheckOptions::outside_parks`] the token can go at any time while the dispatcher is in
+//! its loop and not parked. That is more than the calls above can do. It cannot go between
+//! the generation check of the wait and the park, where the dispatcher runs no other code.
+//! Workers need no such step. They check their condition right before every park, and what
+//! wakes them changes the condition before it unparks. A token that is lost before the
+//! check is then not needed.
+//!
 //! # Properties
 //!
 //! - No deadlock: when no thread can run, all of them have exited.
 //! - The run can end from every state.
 //! - CopperLists launch and commit in order, once, when their steps are done and within
 //!   `max_in_flight`. The ones older than a failed one commit before the run ends.
+//! - Nothing launches after the dispatcher took a failure, or before the rate deadline.
 //! - The run ends with an error when something failed, and only then.
 //! - A stage runs after every declared dependency, on the storage of its CopperList.
 //!   The planner checks that the declared dependencies cover the graph; this check does
 //!   not.
+//! - A stage runs only after its own step asked whether the CopperList is aborted and was
+//!   told that it is not. A parallel stage can abort it right after that answer.
+//! - A CopperList commits as aborted when one of its stages aborted it, and only then.
 //!
 //! # Simplifications
 //!
@@ -78,6 +114,11 @@
 //! - A stage, when the calls before it in the transition had no effect. No answer that
 //!   another thread gets depends on whether the stage ran. The failure and abort budgets
 //!   are counters, so the order in which they are used makes no difference.
+//!
+//! The step of outside code only clears the park token of the dispatcher. No call above
+//! reads or changes that token, and none parks the dispatcher, so the step can follow the
+//! moved call instead. If the call ends the loop, the step is left out: the dispatcher does
+//! not park on its token after the loop.
 //!
 //! If a property breaks in the original run before the call was made, the call is left
 //! out instead of moved, together with the effect-free calls before a stage. The moved
@@ -160,6 +201,19 @@ impl Default for Faults {
     }
 }
 
+/// How many CopperLists can be in flight during a check. See the [module
+/// documentation](self#window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    /// The built window if the run launches more CopperLists than that. Otherwise two, or
+    /// the CopperLists of a cycle if they are more.
+    Automatic,
+    /// `max_in_flight` of the schedule.
+    AsBuilt,
+    /// This many: at least the CopperLists of a cycle, at most the built window.
+    Scaled(usize),
+}
+
 /// Bounds of a check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckOptions {
@@ -174,6 +228,10 @@ pub struct CheckOptions {
     /// How many stages of a run can abort their CopperList.
     pub aborts: u32,
     pub rate_limit: RateLimit,
+    pub window: Window,
+    /// Code that the dispatcher calls can park and so consume a wake-up. See the [module
+    /// documentation](self#coverage).
+    pub outside_parks: bool,
     /// Also report a run that launches nothing and ends without the error of a worker
     /// that failed to start.
     pub require_idle_startup_error: bool,
@@ -183,6 +241,8 @@ pub struct CheckOptions {
     pub full_search: bool,
     /// [`assert_app`] fails when the search gives up before it covers every state.
     pub require_complete: bool,
+    /// [`assert_app`] fails when no launch was held back by the window.
+    pub require_window_limit: bool,
 }
 
 impl Default for CheckOptions {
@@ -194,10 +254,13 @@ impl Default for CheckOptions {
             faults: Faults::default(),
             aborts: 1,
             rate_limit: RateLimit::Configured,
+            window: Window::Automatic,
+            outside_parks: true,
             require_idle_startup_error: false,
             max_states: 5_000_000,
             full_search: false,
             require_complete: true,
+            require_window_limit: true,
         }
     }
 }
@@ -209,12 +272,16 @@ pub enum ViolationKind {
     Deadlock,
     /// Threads can run, but no order ends the run.
     ExitUnreachable,
-    /// A CopperList was launched out of order, without capacity or after the stop.
+    /// A CopperList was launched out of order, without capacity, before the rate deadline,
+    /// or after the stop or a failure.
     LaunchSafety,
     /// A CopperList was committed out of order or unfinished, or not at all.
     CommitSafety,
     /// A stage ran before one it depends on, or on the wrong storage.
     CausalOrder,
+    /// A stage ran without asking whether its CopperList is aborted, or the commit does not
+    /// show what the stages asked for.
+    AbortHandling,
     /// The run lost an error or made one up.
     RunResult,
 }
@@ -245,6 +312,51 @@ impl Display for Violation {
     }
 }
 
+/// The CopperLists that a schedule has room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    /// The window: how many can be in flight.
+    pub max_in_flight: usize,
+    pub storage_slots: usize,
+}
+
+/// Situations that at least one run of the search came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reached {
+    /// The dispatcher had a CopperList to launch, but the window was full.
+    pub window_limit: bool,
+    /// A launch found no free storage.
+    pub storage_refusal: bool,
+    /// A CopperList took the storage slot of an earlier one.
+    pub storage_slot_reuse: bool,
+    /// A CopperList took the lane slot of an earlier one.
+    pub lane_slot_reuse: bool,
+}
+
+impl Reached {
+    fn merge(&mut self, other: Self) {
+        self.window_limit |= other.window_limit;
+        self.storage_refusal |= other.storage_refusal;
+        self.storage_slot_reuse |= other.storage_slot_reuse;
+        self.lane_slot_reuse |= other.lane_slot_reuse;
+    }
+}
+
+impl Display for Reached {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        let answer = |reached| if reached { "yes" } else { "no" };
+        write!(
+            f,
+            "Launch held back by the window: {}, refused for storage: {}, storage slot reused: \
+             {}, lane slot reused: {}",
+            answer(self.window_limit),
+            answer(self.storage_refusal),
+            answer(self.storage_slot_reuse),
+            answer(self.lane_slot_reuse)
+        )
+    }
+}
+
 /// Outcome of a check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckReport {
@@ -257,6 +369,11 @@ pub struct CheckReport {
     /// The options of the check. [`RateLimit::Configured`] is resolved.
     pub options: CheckOptions,
     pub async_output: bool,
+    /// What the check used. It differs from [`Self::built_capacity`] when the window is
+    /// scaled.
+    pub capacity: Capacity,
+    pub built_capacity: Capacity,
+    pub reached: Reached,
     pub violation: Option<Violation>,
 }
 
@@ -298,6 +415,23 @@ impl Display for CheckReport {
             "Rate limit: {:?}, asynchronous output: {}, faults: {:?}",
             options.rate_limit, self.async_output, options.faults
         )?;
+        let Capacity {
+            max_in_flight,
+            storage_slots,
+        } = self.capacity;
+        write!(
+            f,
+            "Window: {max_in_flight} CopperLists, storage: {storage_slots} slots"
+        )?;
+        let built = self.built_capacity;
+        if self.capacity != built {
+            write!(
+                f,
+                ". Scaled down from {} and {}: not a proof for the built size",
+                built.max_in_flight, built.storage_slots
+            )?;
+        }
+        writeln!(f, "\n{}", self.reached)?;
         writeln!(f, "{states} states, {transitions} transitions")?;
         if let Some(violation) = &self.violation {
             write!(f, "{violation}")?;
@@ -379,8 +513,10 @@ pub fn check_app<A: ParallelApp>(options: &CheckOptions) -> CuResult<CheckReport
 ///
 /// # Panics
 ///
-/// When a property is broken, when [`check_app`] fails, and when the search is incomplete
-/// and [`CheckOptions::require_complete`] is set.
+/// When a property is broken and when [`check_app`] fails. Unless
+/// [`CheckOptions::require_complete`] is off, also when the search is incomplete. Unless
+/// [`CheckOptions::require_window_limit`] is off, also when no launch was held back by the
+/// window.
 pub fn assert_app<A: ParallelApp>(options: &CheckOptions) -> CheckReport {
     let report = match check_app::<A>(options) {
         Ok(report) => report,
@@ -389,6 +525,13 @@ pub fn assert_app<A: ParallelApp>(options: &CheckOptions) -> CheckReport {
     assert!(
         report.violation.is_none() && (report.complete || !options.require_complete),
         "{report}"
+    );
+    assert!(
+        report.reached.window_limit || !options.require_window_limit,
+        "A launch was never held back by the window of {window} CopperLists. Raise \
+         `copperlists` above `max_in_flight`, or scale the window below `copperlists` with \
+         `Window::Automatic` or `Window::Scaled`\n{report}",
+        window = report.capacity.max_in_flight
     );
     report
 }

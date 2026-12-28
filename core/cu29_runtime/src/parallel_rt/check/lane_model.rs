@@ -126,6 +126,11 @@ impl LaneModel {
         core::mem::take(&mut self.dispatcher)
     }
 
+    /// Whether the dispatcher has a park token.
+    pub(super) fn has_dispatcher_token(&self) -> bool {
+        self.dispatcher
+    }
+
     /// Consumes the park token of `worker` and returns whether it was set.
     pub(super) fn unpark_worker_thread(&mut self, worker: usize) -> bool {
         match &mut self.worker_threads[worker] {

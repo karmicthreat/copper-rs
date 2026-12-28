@@ -5,11 +5,14 @@ use super::tables::ScheduleTables;
 use super::*;
 use crate::config::CuConfig;
 use crate::parallel_rt::LaneExecutor;
+use crate::parallel_rt::StopRequest;
+use crate::parallel_rt::WaitFor;
 use crate::planner::StepPrecedence;
 use crate::planner::assemble_runtime_plan_for_mission;
 use alloc::format;
 use alloc::vec;
 use core::time::Duration;
+use cu29_clock::CuDuration;
 use cu29_traits::CuError;
 use std::sync::Barrier;
 use std::thread;
@@ -36,6 +39,14 @@ fn pipeline_with_delivery(delivery: &str) -> DistributedSchedule {
             cnx: [(src: "source", dst: "sink", msg: "u32", delivery: {delivery})],
         )"#
     ))
+}
+
+/// Source and sink on a worker each. With more storage than the window, a full window does
+/// not mean full storage.
+fn pipeline_with_capacity(max_in_flight: usize, storage_slots: usize) -> DistributedSchedule {
+    chain(2, max_in_flight)
+        .with_storage_slots(storage_slots)
+        .expect("enough storage")
 }
 
 /// Source and sink of two CopperLists per cycle. `workers` and `dependencies` index
@@ -114,7 +125,7 @@ fn fork_join() -> DistributedSchedule {
 }
 
 /// `workers` tasks in a row, one per worker.
-fn chain(workers: usize) -> DistributedSchedule {
+fn chain(workers: usize, max_in_flight: usize) -> DistributedSchedule {
     let last = workers - 1;
     let tasks: String = (0..workers)
         .map(|task| format!(r#"(id: "t{task}", type: "T{task}"),"#))
@@ -124,7 +135,7 @@ fn chain(workers: usize) -> DistributedSchedule {
         .collect();
     let schedule = schedule(&format!(
         r#"(
-            runtime: (planner: (kind: Pipeline, config: {{"max_in_flight": 2}})),
+            runtime: (planner: (kind: Pipeline, config: {{"max_in_flight": {max_in_flight}}})),
             tasks: [{tasks}],
             cnx: [{connections}],
         )"#
@@ -194,6 +205,13 @@ fn test_healthy_pipeline_is_verified() {
 }
 
 #[test]
+fn test_healthy_pipeline_with_spare_storage_is_verified() {
+    let schedule = pipeline_with_capacity(2, 4);
+    assert_verified(&schedule, &with_failures(0, NO_FAULTS));
+    assert_verified(&schedule, &with_failures(1, Faults::default()));
+}
+
+#[test]
 fn test_healthy_explicit_schedule_is_verified() {
     assert_verified(&explicit(), &with_failures(0, NO_FAULTS));
 }
@@ -216,6 +234,17 @@ fn test_pipeline_with_one_failure_is_verified() {
 #[test]
 fn test_fork_join_with_one_failure_is_verified() {
     assert_verified(&fork_join(), &with_failures(1, Faults::default()));
+}
+
+/// The filter and the features stage of a CopperList run in parallel. One can abort it right
+/// after the other was told that it is not aborted. Both then run, which is correct.
+#[test]
+fn test_abort_races_of_parallel_stages_are_verified() {
+    let options = CheckOptions {
+        aborts: 2,
+        ..with_failures(0, NO_FAULTS)
+    };
+    assert_verified(&fork_join(), &options);
 }
 
 /// No worker of this graph can fail on an older CopperList after another one failed.
@@ -415,6 +444,437 @@ fn test_finds_deadline_race_of_two_reads() {
     assert_verified(&pipeline(), &options);
 }
 
+fn violation_of<L: ScheduleLogic>(
+    schedule: &DistributedSchedule,
+    options: &CheckOptions,
+) -> Violation {
+    violation(check_schedule_with::<L>(schedule, options).expect("check"))
+}
+
+/// Launches one CopperList more when `WINDOW` are in flight.
+struct ExtraLaunch<const WINDOW: usize>;
+
+impl<const WINDOW: usize> ScheduleLogic for ExtraLaunch<WINDOW> {
+    fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
+        let pass = core.pass(env)?;
+        if core.in_flight() == WINDOW {
+            env.try_launch(core.next_commit_clid() + core.in_flight() as u64)?;
+        }
+        Ok(pass)
+    }
+}
+
+#[test]
+fn test_finds_launch_over_capacity() {
+    let options = with_failures(0, NO_FAULTS);
+    let found = violation_of::<ExtraLaunch<2>>(&pipeline_with_capacity(2, 4), &options);
+    assert_eq!(found.kind, ViolationKind::LaunchSafety);
+    assert!(found.detail.ends_with("with 2 in flight"), "{found}");
+
+    // Every slot is taken when the window is full. The storage refuses the extra launch and
+    // hides the fault.
+    let report = check_schedule_with::<ExtraLaunch<2>>(&pipeline_with_capacity(2, 2), &options);
+    let report = report.expect("check");
+    assert!(report.is_verified(), "{report}");
+    assert!(report.reached.storage_refusal);
+}
+
+/// Four CopperLists never fill the built window of eight, so only a scaled one shows the
+/// fault. The scaled storage has to keep a spare slot for that.
+#[test]
+fn test_scaled_window_finds_launch_over_capacity() {
+    let schedule = pipeline_with_capacity(8, 16);
+    let options = with_failures(0, NO_FAULTS);
+    let found = violation_of::<ExtraLaunch<2>>(&schedule, &options);
+    assert_eq!(found.kind, ViolationKind::LaunchSafety);
+
+    let as_built = CheckOptions {
+        window: Window::AsBuilt,
+        aborts: 0,
+        rate_limit: RateLimit::Off,
+        outside_parks: false,
+        ..options
+    };
+    let report = check_schedule_with::<ExtraLaunch<8>>(&schedule, &as_built).expect("check");
+    assert!(
+        report.is_verified() && !report.reached.window_limit,
+        "{report}"
+    );
+}
+
+#[test]
+fn test_window_is_scaled_to_the_bound() {
+    let capacity = |schedule: &DistributedSchedule, window, copperlists| {
+        let options = CheckOptions {
+            window,
+            copperlists,
+            max_states: 1,
+            ..with_failures(0, NO_FAULTS)
+        };
+        check_schedule(schedule, &options).ok().map(|report| {
+            assert_eq!(report.built_capacity.storage_slots, schedule.storage_slots);
+            (report.capacity.max_in_flight, report.capacity.storage_slots)
+        })
+    };
+    let spare = pipeline_with_capacity(8, 16);
+    assert_eq!(capacity(&spare, Window::Automatic, 4), Some((2, 3)));
+    assert_eq!(capacity(&spare, Window::Automatic, 1), Some((2, 3)));
+    assert_eq!(capacity(&spare, Window::Automatic, 8), Some((2, 3)));
+    assert_eq!(capacity(&spare, Window::Automatic, 9), Some((8, 16)));
+    assert_eq!(capacity(&spare, Window::AsBuilt, 4), Some((8, 16)));
+    assert_eq!(capacity(&spare, Window::Scaled(3), 4), Some((3, 4)));
+    assert_eq!(capacity(&spare, Window::Scaled(8), 4), Some((8, 16)));
+    assert!(capacity(&spare, Window::Scaled(0), 4).is_none());
+    assert!(capacity(&spare, Window::Scaled(9), 4).is_none());
+
+    let tight = pipeline_with_capacity(8, 8);
+    assert_eq!(capacity(&tight, Window::Automatic, 4), Some((2, 2)));
+    let serial_window = pipeline_with_capacity(1, 1);
+    assert_eq!(capacity(&serial_window, Window::Automatic, 1), Some((1, 1)));
+
+    // A cycle of two CopperLists needs a window of two.
+    assert_eq!(capacity(&explicit(), Window::Automatic, 1), Some((2, 2)));
+    assert!(capacity(&explicit(), Window::Scaled(1), 4).is_none());
+}
+
+#[test]
+fn test_report_tells_what_the_search_reached() {
+    let options = CheckOptions {
+        aborts: 0,
+        rate_limit: RateLimit::Off,
+        window: Window::AsBuilt,
+        ..with_failures(0, NO_FAULTS)
+    };
+    let reached = |schedule: &DistributedSchedule, copperlists| {
+        let options = CheckOptions {
+            copperlists,
+            ..options.clone()
+        };
+        let report = check_schedule(schedule, &options).expect("check");
+        std::println!("{report}");
+        report.reached
+    };
+    let spare = pipeline_with_capacity(2, 4);
+    // Two CopperLists fill the window, but the run wants no third one.
+    assert_eq!(reached(&spare, 2), Reached::default());
+    assert_eq!(
+        reached(&spare, 4),
+        Reached {
+            window_limit: true,
+            lane_slot_reuse: true,
+            ..Reached::default()
+        }
+    );
+    assert!(reached(&spare, 5).storage_slot_reuse);
+
+    // Asynchronous output holds storage after the commit.
+    let output = pipeline_with_capacity(2, 2).with_async_output(true);
+    assert!(reached(&output, 3).storage_refusal);
+}
+
+/// Forgets that a failure ended launching.
+struct LaunchesAfterFailure;
+
+impl ScheduleLogic for LaunchesAfterFailure {
+    fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
+        let pass = core.pass(env)?;
+        core.resume_launching_after_failure();
+        Ok(pass)
+    }
+}
+
+/// The dispatcher goes on after a failure only for an older CopperList in flight. A launch
+/// next to both needs a window of three.
+#[test]
+fn test_finds_launch_after_a_failure() {
+    let options = CheckOptions {
+        aborts: 0,
+        rate_limit: RateLimit::Off,
+        ..with_failures(1, STAGE_FAULTS)
+    };
+    let schedule = pipeline_with_capacity(3, 4);
+    let found = violation_of::<LaunchesAfterFailure>(&schedule, &options);
+    assert_eq!(found.kind, ViolationKind::LaunchSafety);
+    assert!(
+        found
+            .detail
+            .ends_with("after the dispatcher took a failure"),
+        "{found}"
+    );
+    assert_verified(&schedule, &options);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvFault {
+    /// The launch does not wait for the rate deadline.
+    IgnoredDeadline,
+    /// The generation for the wait is read right before the wait, not before the checks.
+    LateGeneration,
+}
+
+/// Passes the calls of the dispatcher on, except for one fault.
+struct FaultyEnv<'a, E> {
+    env: &'a mut E,
+    fault: EnvFault,
+}
+
+impl<E: DispatchEnv> DispatchEnv for FaultyEnv<'_, E> {
+    fn progress_generation(&mut self) -> u64 {
+        if self.fault == EnvFault::LateGeneration {
+            return 0;
+        }
+        self.env.progress_generation()
+    }
+
+    fn try_reclaim_storage(&mut self) -> CuResult<bool> {
+        self.env.try_reclaim_storage()
+    }
+
+    fn take_failure(&mut self) -> Option<u64> {
+        self.env.take_failure()
+    }
+
+    fn completion_ready(&mut self, clid: u64) -> bool {
+        self.env.completion_ready(clid)
+    }
+
+    fn commit_in_sync(&mut self, clid: u64) -> bool {
+        self.env.commit_in_sync(clid)
+    }
+
+    fn commit(&mut self, clid: u64) -> CuResult<()> {
+        self.env.commit(clid)
+    }
+
+    fn release_commit(&mut self, next_clid: u64) {
+        self.env.release_commit(next_clid);
+    }
+
+    fn stop_requested(&mut self) -> StopRequest {
+        self.env.stop_requested()
+    }
+
+    fn stop_admitting(&mut self) {
+        self.env.stop_admitting();
+    }
+
+    fn deadline_remaining(&mut self) -> Option<CuDuration> {
+        let remaining = self.env.deadline_remaining();
+        remaining.filter(|_| self.fault != EnvFault::IgnoredDeadline)
+    }
+
+    fn try_launch(&mut self, clid: u64) -> CuResult<bool> {
+        self.env.try_launch(clid)
+    }
+
+    fn record_tick(&mut self, clid: u64, overran: bool) {
+        self.env.record_tick(clid, overran);
+    }
+
+    fn has_pending_storage(&mut self) -> bool {
+        self.env.has_pending_storage()
+    }
+
+    fn wait_reclaim_storage(&mut self) -> CuResult<()> {
+        self.env.wait_reclaim_storage()
+    }
+
+    fn discard_output_slot_wait(&mut self) {
+        self.env.discard_output_slot_wait();
+    }
+
+    fn wait_for_progress(&mut self, observed: u64, wait: WaitFor) {
+        let observed = if self.fault == EnvFault::LateGeneration {
+            self.env.progress_generation()
+        } else {
+            observed
+        };
+        self.env.wait_for_progress(observed, wait);
+    }
+
+    fn deadline_ready(&mut self) -> bool {
+        self.env.deadline_ready()
+    }
+}
+
+struct LaunchesBeforeDeadline;
+
+impl ScheduleLogic for LaunchesBeforeDeadline {
+    fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
+        let fault = EnvFault::IgnoredDeadline;
+        core.pass(&mut FaultyEnv { env, fault })
+    }
+}
+
+#[test]
+fn test_finds_launch_before_the_deadline() {
+    let options = CheckOptions {
+        rate_limit: RateLimit::On,
+        ..with_failures(0, NO_FAULTS)
+    };
+    let found = violation_of::<LaunchesBeforeDeadline>(&pipeline(), &options);
+    assert_eq!(found.kind, ViolationKind::LaunchSafety);
+    assert!(
+        found.detail.ends_with("before the rate deadline"),
+        "{found}"
+    );
+}
+
+struct ReadsGenerationLate;
+
+impl ScheduleLogic for ReadsGenerationLate {
+    fn pass<E: DispatchEnv>(core: &mut DispatchCore, env: &mut E) -> CuResult<DispatchPass> {
+        let fault = EnvFault::LateGeneration;
+        core.pass(&mut FaultyEnv { env, fault })
+    }
+}
+
+/// A worker finishes after the dispatcher looked for completed CopperLists and before it
+/// reads the generation. The generation then shows nothing new, and the token of the wake-up
+/// is all that keeps the dispatcher awake. The fault is only visible when something can
+/// consume that token.
+#[test]
+fn test_finds_lost_wakeup_of_a_late_generation_read() {
+    let options = CheckOptions {
+        aborts: 0,
+        rate_limit: RateLimit::Off,
+        ..with_failures(0, NO_FAULTS)
+    };
+    let found = violation_of::<ReadsGenerationLate>(&pipeline(), &options);
+    assert_eq!(found.kind, ViolationKind::Deadlock);
+    let step = "outside code: consumes the dispatcher's park token";
+    assert!(found.trace.iter().any(|line| line == step), "{found}");
+
+    let without_parks = CheckOptions {
+        outside_parks: false,
+        ..options
+    };
+    let report = check_schedule_with::<ReadsGenerationLate>(&pipeline(), &without_parks);
+    let report = report.expect("check");
+    assert!(report.is_verified(), "{report}");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaneFault {
+    /// An abort is not recorded.
+    LostAbort,
+    /// The stage runs without a look at the abort flag.
+    UnreadAbort,
+}
+
+/// Passes the calls of a worker on, except for one fault.
+struct FaultyLanes<'a, L> {
+    lanes: &'a L,
+    fault: LaneFault,
+}
+
+impl<L: WorkerLanes> WorkerLanes for FaultyLanes<'_, L> {
+    fn wait_admitted(&self, clid: u64) -> Option<*mut u8> {
+        self.lanes.wait_admitted(clid)
+    }
+
+    fn wait_progress(&self, worker: usize, target: u64) -> bool {
+        self.lanes.wait_progress(worker, target)
+    }
+
+    fn is_shut_down(&self) -> bool {
+        self.lanes.is_shut_down()
+    }
+
+    fn is_aborted(&self, clid: u64) -> bool {
+        self.fault != LaneFault::UnreadAbort && self.lanes.is_aborted(clid)
+    }
+
+    fn abort(&self, clid: u64) {
+        if self.fault != LaneFault::LostAbort {
+            self.lanes.abort(clid);
+        }
+    }
+
+    fn publish_error(&self, clid: u64, error: CuError) {
+        self.lanes.publish_error(clid, error);
+    }
+
+    fn publish_progress(
+        &self,
+        worker: usize,
+        progress: u64,
+        dependent_workers: &[usize],
+        terminal: bool,
+    ) {
+        self.lanes
+            .publish_progress(worker, progress, dependent_workers, terminal);
+    }
+}
+
+struct LosesAborts;
+
+impl ScheduleLogic for LosesAborts {
+    fn run_step<L, S>(
+        lanes: &L,
+        step: &WorkerStep<'_>,
+        first_clid: u64,
+        cycle: u64,
+        run_stage: S,
+    ) -> WorkerPass
+    where
+        L: WorkerLanes,
+        S: FnOnce(u64, *mut u8) -> ProcessStepResult,
+    {
+        let fault = LaneFault::LostAbort;
+        run_worker_step(
+            &FaultyLanes { lanes, fault },
+            step,
+            first_clid,
+            cycle,
+            run_stage,
+        )
+    }
+}
+
+struct IgnoresAborts;
+
+impl ScheduleLogic for IgnoresAborts {
+    fn run_step<L, S>(
+        lanes: &L,
+        step: &WorkerStep<'_>,
+        first_clid: u64,
+        cycle: u64,
+        run_stage: S,
+    ) -> WorkerPass
+    where
+        L: WorkerLanes,
+        S: FnOnce(u64, *mut u8) -> ProcessStepResult,
+    {
+        let fault = LaneFault::UnreadAbort;
+        run_worker_step(
+            &FaultyLanes { lanes, fault },
+            step,
+            first_clid,
+            cycle,
+            run_stage,
+        )
+    }
+}
+
+#[test]
+fn test_finds_faulty_abort_handling() {
+    let options = with_failures(0, NO_FAULTS);
+    let lost = violation_of::<LosesAborts>(&fork_join(), &options);
+    assert_eq!(lost.kind, ViolationKind::AbortHandling);
+    assert!(
+        lost.detail.ends_with("as if no stage had aborted it"),
+        "{lost}"
+    );
+
+    let ignored = violation_of::<IgnoresAborts>(&fork_join(), &options);
+    assert_eq!(ignored.kind, ViolationKind::AbortHandling);
+    assert!(
+        ignored.detail.contains("runs without an answer"),
+        "{ignored}"
+    );
+}
+
 fn violation_of_tables(tables: &ScheduleTables<'_>) -> Violation {
     let options = with_failures(0, NO_FAULTS);
     violation(explore::<Shipped>(tables, &options).expect("check"))
@@ -512,35 +972,65 @@ fn full(options: &CheckOptions) -> CheckOptions {
 fn assert_same_verdict<L: ScheduleLogic>(schedule: &DistributedSchedule, options: &CheckOptions) {
     let reduced = check_schedule_with::<L>(schedule, options).expect("reduced check");
     let full = check_schedule_with::<L>(schedule, &full(options)).expect("full check");
-    std::println!("{} of {} states", reduced.states, full.states);
     let kind = |report: &CheckReport| report.violation.as_ref().map(|violation| violation.kind);
+    std::println!(
+        "{} of {} states, {:?}",
+        reduced.states,
+        full.states,
+        kind(&full)
+    );
     assert!(full.complete || full.violation.is_some(), "{full}");
     assert_eq!(kind(&reduced), kind(&full), "{reduced}{full}");
     assert_eq!(reduced.complete, full.complete);
     assert!(!full.complete || reduced.states <= full.states);
 }
 
-#[test]
-fn test_reduction_keeps_the_verdict_of_every_graph() {
-    let bounded = |copperlists, options| CheckOptions {
-        copperlists,
-        ..options
-    };
-    for schedule in [&pipeline(), &explicit(), &ring(), &fork_join()] {
-        for aborts in [0, 1] {
-            let options = |failures, faults| CheckOptions {
-                aborts,
-                rate_limit: RateLimit::On,
-                ..with_failures(failures, faults)
-            };
-            assert_same_verdict::<Shipped>(schedule, &bounded(4, options(0, NO_FAULTS)));
-            assert_same_verdict::<Shipped>(schedule, &bounded(2, options(2, Faults::default())));
-        }
+/// Checks that both searches agree on `schedule`, with and without failures and aborts.
+fn assert_same_verdict_of_shipped(schedule: &DistributedSchedule) {
+    for aborts in [0, 1] {
+        let options = |copperlists, failures, faults| CheckOptions {
+            copperlists,
+            aborts,
+            rate_limit: RateLimit::On,
+            window: Window::AsBuilt,
+            ..with_failures(failures, faults)
+        };
+        assert_same_verdict::<Shipped>(schedule, &options(4, 0, NO_FAULTS));
+        assert_same_verdict::<Shipped>(schedule, &options(2, 2, Faults::default()));
     }
-    let options = bounded(2, with_failures(1, Faults::default()));
-    assert_same_verdict::<Shipped>(&pipeline().with_async_output(true), &options);
+}
+
+#[test]
+fn test_reduction_keeps_the_verdict_of_pipelines() {
+    assert_same_verdict_of_shipped(&pipeline());
+    assert_same_verdict_of_shipped(&pipeline_with_capacity(2, 4));
+}
+
+#[test]
+fn test_reduction_keeps_the_verdict_of_explicit_schedules() {
+    for schedule in [explicit(), ring(), fork_join()] {
+        assert_same_verdict_of_shipped(&schedule);
+    }
+}
+
+#[test]
+fn test_reduction_keeps_the_verdict_with_asynchronous_output() {
+    let options = CheckOptions {
+        copperlists: 2,
+        window: Window::AsBuilt,
+        ..with_failures(1, Faults::default())
+    };
+    let output = pipeline().with_async_output(true);
+    assert_same_verdict::<Shipped>(&output, &options);
     let lookahead = pipeline_with_delivery("next").with_async_output(true);
     assert_same_verdict::<Shipped>(&lookahead, &options);
+
+    // The other searches let outside code consume the token of the dispatcher.
+    let without_parks = CheckOptions {
+        outside_parks: false,
+        ..options
+    };
+    assert_same_verdict::<Shipped>(&output, &without_parks);
 }
 
 #[test]
@@ -552,6 +1042,28 @@ fn test_reduction_keeps_the_verdict_of_faulty_logic() {
     };
     assert_same_verdict::<TwoDeadlineReads>(&pipeline(), &options);
     assert_same_verdict::<NeverExits>(&pipeline(), &options);
+    assert_same_verdict::<LaunchesBeforeDeadline>(&pipeline(), &options);
+    assert_same_verdict::<LosesAborts>(&pipeline(), &options);
+    assert_same_verdict::<IgnoresAborts>(&pipeline(), &options);
+    let spare_storage = pipeline_with_capacity(2, 4);
+    assert_same_verdict::<ExtraLaunch<2>>(&spare_storage, &options);
+    assert_same_verdict::<ExtraLaunch<2>>(&pipeline(), &options);
+    for outside_parks in [false, true] {
+        let options = CheckOptions {
+            outside_parks,
+            ..options.clone()
+        };
+        assert_same_verdict::<ReadsGenerationLate>(&pipeline(), &options);
+    }
+    let failure = CheckOptions {
+        copperlists: 3,
+        window: Window::AsBuilt,
+        aborts: 0,
+        rate_limit: RateLimit::Off,
+        ..with_failures(1, STAGE_FAULTS)
+    };
+    let wide = pipeline_with_capacity(3, 4);
+    assert_same_verdict::<LaunchesAfterFailure>(&wide, &failure);
     let idle = CheckOptions {
         require_idle_startup_error: true,
         ..with_failures(1, Faults::default())
@@ -602,6 +1114,7 @@ fn test_reduction_keeps_the_verdict_of_broken_tables() {
             copperlists: 2 + random.below(2),
             aborts: random.below(2) as u32,
             rate_limit: RateLimit::Off,
+            window: Window::AsBuilt,
             ..with_failures(random.below(2) as u32, Faults::default())
         };
         let reduced = explore::<Shipped>(&tables, &options).expect("reduced check");
@@ -642,7 +1155,7 @@ fn test_search_size_per_worker() {
         (4, &large, false),
         (5, &small, false),
     ] {
-        let schedule = chain(workers);
+        let schedule = chain(workers, 2);
         for full_search in [false, true] {
             if full_search && !compared {
                 continue;
@@ -662,6 +1175,69 @@ fn test_search_size_per_worker() {
             );
             assert!(report.violation.is_none(), "{report}");
         }
+    }
+}
+
+/// Prints how the search grows with a scaled window, for four workers and a built window of
+/// eight.
+#[test]
+#[ignore = "takes minutes in a debug build"]
+fn test_search_size_per_window() {
+    let schedule = chain(4, 8);
+    for window in [2, 3] {
+        for aborts in [0, 1] {
+            for rate_limit in [RateLimit::Off, RateLimit::On] {
+                let options = CheckOptions {
+                    window: Window::Scaled(window),
+                    aborts,
+                    rate_limit,
+                    max_states: 60_000_000,
+                    ..with_failures(1, Faults::default())
+                };
+                let start = Instant::now();
+                let report = check_schedule(&schedule, &options).expect("check");
+                std::println!(
+                    "window {window}, {aborts} aborts, rate limit {rate_limit:?}: {} states, \
+                     complete {}, {:?}",
+                    report.states,
+                    report.complete,
+                    start.elapsed()
+                );
+                assert!(report.violation.is_none(), "{report}");
+            }
+        }
+    }
+}
+
+/// Prints what the consumed wake-ups of the dispatcher add to the search.
+#[test]
+#[ignore = "only prints the size of the search"]
+fn test_search_size_of_outside_parks() {
+    let options = with_failures(1, Faults::default());
+    let no_stage_faults = CheckOptions {
+        faults: Faults {
+            stage: false,
+            ..Faults::default()
+        },
+        ..options.clone()
+    };
+    for (name, schedule, options) in [
+        ("pipeline", pipeline(), &options),
+        ("spare storage", pipeline_with_capacity(2, 4), &options),
+        ("fork-join", fork_join(), &options),
+        ("explicit", explicit(), &no_stage_faults),
+        ("ring", ring(), &no_stage_faults),
+    ] {
+        let states = [false, true].map(|outside_parks| {
+            let options = CheckOptions {
+                outside_parks,
+                ..options.clone()
+            };
+            let report = check_schedule(&schedule, &options).expect("check");
+            assert!(report.is_verified(), "{report}");
+            report.states
+        });
+        std::println!("{name}: {} states, {} with parks", states[0], states[1]);
     }
 }
 
